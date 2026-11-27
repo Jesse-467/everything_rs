@@ -142,7 +142,7 @@ impl MockSearchClient {
 
             let dir_idx = ((val as usize) % DIRS.len()) as u16;
             let stem_idx = (((val >> 8) as usize) % STEMS.len()) as u16;
-            let is_dir = (val & 0x1F) == 0; // ~3% 为目录
+            let is_dir = (val & 0x0F) == 0 || i == 1 || i == 4; // ~6% 为文件夹，首屏立即可见
             let kind = if is_dir {
                 EntryKind::Directory
             } else {
@@ -154,7 +154,13 @@ impl MockSearchClient {
                 (((val >> 16) as usize) % (EXTS.len() - 1)) as u8
             };
             let size_bytes = if is_dir {
-                0
+                // 模拟 NTFS 索引自底向上聚合得到的文件夹递归总大小（4 MB ~ 12 GB）
+                match (val >> 24) & 0x3 {
+                    0 => 4 * 1024 * 1024 + ((val >> 32) % (120 * 1024 * 1024)),
+                    1 => 128 * 1024 * 1024 + ((val >> 32) % (900 * 1024 * 1024)),
+                    2 => 1024 * 1024 * 1024 + ((val >> 32) % (4 * 1024 * 1024 * 1024)),
+                    _ => 4 * 1024 * 1024 * 1024 + ((val >> 32) % (8 * 1024 * 1024 * 1024)),
+                }
             } else {
                 // 混合小文件与大文件（几百 B 到 ~250 MB）
                 match (val >> 24) & 0x7 {
@@ -707,11 +713,7 @@ impl SearchClient for MockSearchClient {
                     },
                     full_path: wide,
                     name_start: name_start_u16 as u32,
-                    size_bytes: if rec.kind == EntryKind::Directory {
-                        None
-                    } else {
-                        Some(rec.size_bytes)
-                    },
+                    size_bytes: Some(rec.size_bytes),
                     modified_utc: Some(rec.modified_utc),
                     highlights,
                 });
