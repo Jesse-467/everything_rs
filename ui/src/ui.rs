@@ -244,6 +244,7 @@ impl RsSearchApp {
                     self.force_quit = true;
                     self.controller.release_active_snapshot();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                    std::process::exit(0);
                 }
             }
         }
@@ -266,7 +267,7 @@ impl RsSearchApp {
             self.force_quit = true;
             self.controller.release_active_snapshot();
             ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+            std::process::exit(0);
         }
 
         // Esc：优先关闭重命名弹窗或退出路径只读划词模式，否则隐藏窗口到托盘
@@ -683,6 +684,8 @@ impl RsSearchApp {
         let mut pending_open_rename: Option<Vec<(String, String)>> = None;
         let mut pending_trash: Option<Vec<String>> = None;
         let mut pending_clear_checks = false;
+        let mut pending_check_batch_50 = false;
+        let mut first_visible_row: Option<u64> = None;
         let mut toggle_check_rows: Vec<(u64, bool)> = Vec::new();
         let mut clicked_row_event: Option<(u64, bool, bool)> = None;
         let mut start_inline_path: Option<(u64, String)> = None;
@@ -740,15 +743,18 @@ impl RsSearchApp {
                                     let tip = if batch_mode {
                                         "点击清空全部勾选"
                                     } else {
-                                        "勾选左侧复选框启用批量右键操作"
+                                        "点击勾选当前起前 50 项（不足 50 项则全选）"
                                     };
                                     if ui
                                         .add(egui::Button::new(label).frame(false))
                                         .on_hover_text(tip)
                                         .clicked()
-                                        && batch_mode
                                     {
-                                        pending_clear_checks = true;
+                                        if batch_mode {
+                                            pending_clear_checks = true;
+                                        } else {
+                                            pending_check_batch_50 = true;
+                                        }
                                     }
                                 });
                             });
@@ -790,6 +796,9 @@ impl RsSearchApp {
                             // 百万级虚拟滚动核心：仅遍历当前视口内可见的几十行
                             body.rows(ROW_HEIGHT, total_rows, |mut row| {
                                 let row_idx = row.index() as u64;
+                                if first_visible_row.is_none() {
+                                    first_visible_row = Some(row_idx);
+                                }
                                 let is_checked = self.checked_rows.contains(&row_idx);
                                 // 互斥高亮：批量模式下仅复选框勾选行变蓝，单选模式下仅单选行变蓝，杜绝歧义
                                 let is_selected = if batch_mode {
@@ -817,6 +826,10 @@ impl RsSearchApp {
                                     });
                                 });
 
+                                let row_entry_info =
+                                    entry.map(|e| (entry_full_path_string(e), entry_name_string(e)));
+                                let mut row_action = RowMenuAction::None;
+
                                 // 列 1：独立矢量图标 + 名称（截断时仅显示 egui 原生单次完整 Tooltip）
                                 row.col(|ui| {
                                     if let Some(e) = entry {
@@ -832,14 +845,48 @@ impl RsSearchApp {
                                             break_anywhere: true,
                                             overflow_character: Some('…'),
                                         };
-                                        let name_resp =
-                                            ui.add(egui::Label::new(job).selectable(false).sense(Sense::click()));
-                                        if name_resp.double_clicked() {
+                                        let name_resp = ui.add(
+                                            egui::Label::new(job)
+                                                .selectable(false)
+                                                .sense(Sense::click()),
+                                        );
+                                        let cell_resp = ui.interact(
+                                            ui.max_rect(),
+                                            ui.id().with(("name_cell", row_idx)),
+                                            Sense::click(),
+                                        );
+                                        if name_resp.double_clicked() || cell_resp.double_clicked()
+                                        {
                                             pending_open = Some(entry_full_path_string(e));
-                                        } else if name_resp.clicked() {
+                                        } else if name_resp.clicked() || cell_resp.clicked() {
                                             let (ctrl, shift) = ctx
                                                 .input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                             clicked_row_event = Some((row_idx, ctrl, shift));
+                                        }
+                                        if let Some((ref full, ref name)) = row_entry_info {
+                                            let act = &mut row_action;
+                                            name_resp.context_menu(|ui| {
+                                                show_row_context_menu(
+                                                    ui,
+                                                    batch_mode,
+                                                    checked_count,
+                                                    &batch_targets,
+                                                    full,
+                                                    name,
+                                                    act,
+                                                );
+                                            });
+                                            cell_resp.context_menu(|ui| {
+                                                show_row_context_menu(
+                                                    ui,
+                                                    batch_mode,
+                                                    checked_count,
+                                                    &batch_targets,
+                                                    full,
+                                                    name,
+                                                    act,
+                                                );
+                                            });
                                         }
                                     } else {
                                         ui.label(RichText::new("加载中...").weak());
@@ -893,7 +940,6 @@ impl RsSearchApp {
                                                     .selectable(false)
                                                     .sense(Sense::click()),
                                             );
-                                            // 同时响应整格空白区双击，确保路径格任意位置双击都能进入划词态
                                             let cell_resp = ui.interact(
                                                 ui.max_rect(),
                                                 ui.id().with(("path_cell", row_idx)),
@@ -910,11 +956,36 @@ impl RsSearchApp {
                                                 });
                                                 clicked_row_event = Some((row_idx, ctrl, shift));
                                             }
+                                            if let Some((ref full, ref name)) = row_entry_info {
+                                                let act = &mut row_action;
+                                                dir_resp.context_menu(|ui| {
+                                                    show_row_context_menu(
+                                                        ui,
+                                                        batch_mode,
+                                                        checked_count,
+                                                        &batch_targets,
+                                                        full,
+                                                        name,
+                                                        act,
+                                                    );
+                                                });
+                                                cell_resp.context_menu(|ui| {
+                                                    show_row_context_menu(
+                                                        ui,
+                                                        batch_mode,
+                                                        checked_count,
+                                                        &batch_targets,
+                                                        full,
+                                                        name,
+                                                        act,
+                                                    );
+                                                });
+                                            }
                                         }
                                     }
                                 });
 
-                                // 列 3：大小（文件夹同步显示聚合递归大小）
+                                // 列 3：大小（文件夹同步显示聚合递归大小，整格支持右键菜单）
                                 row.col(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(e) = entry {
@@ -925,18 +996,71 @@ impl RsSearchApp {
                                                 } else {
                                                     txt
                                                 };
-                                                ui.label(txt);
+                                                ui.add(egui::Label::new(txt).selectable(false));
                                             }
                                         }
                                     });
+                                    let cell_resp = ui.interact(
+                                        ui.max_rect(),
+                                        ui.id().with(("size_cell", row_idx)),
+                                        Sense::click(),
+                                    );
+                                    if cell_resp.clicked() {
+                                        let (ctrl, shift) =
+                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                        clicked_row_event = Some((row_idx, ctrl, shift));
+                                    }
+                                    if let Some((ref full, ref name)) = row_entry_info {
+                                        let act = &mut row_action;
+                                        cell_resp.context_menu(|ui| {
+                                            show_row_context_menu(
+                                                ui,
+                                                batch_mode,
+                                                checked_count,
+                                                &batch_targets,
+                                                full,
+                                                name,
+                                                act,
+                                            );
+                                        });
+                                    }
                                 });
 
-                                // 列 4：修改时间
+                                // 列 4：修改时间（整格支持右键菜单）
                                 row.col(|ui| {
                                     if let Some(e) = entry {
                                         if let Some(ft) = e.modified_utc {
-                                            ui.label(RichText::new(format_filetime(ft)).monospace());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format_filetime(ft)).monospace(),
+                                                )
+                                                .selectable(false),
+                                            );
                                         }
+                                    }
+                                    let cell_resp = ui.interact(
+                                        ui.max_rect(),
+                                        ui.id().with(("mod_cell", row_idx)),
+                                        Sense::click(),
+                                    );
+                                    if cell_resp.clicked() {
+                                        let (ctrl, shift) =
+                                            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                        clicked_row_event = Some((row_idx, ctrl, shift));
+                                    }
+                                    if let Some((ref full, ref name)) = row_entry_info {
+                                        let act = &mut row_action;
+                                        cell_resp.context_menu(|ui| {
+                                            show_row_context_menu(
+                                                ui,
+                                                batch_mode,
+                                                checked_count,
+                                                &batch_targets,
+                                                full,
+                                                name,
+                                                act,
+                                            );
+                                        });
                                     }
                                 });
 
@@ -946,125 +1070,31 @@ impl RsSearchApp {
                                         ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                     clicked_row_event = Some((row_idx, ctrl, shift));
                                 }
-
-                                if let Some(e) = entry {
-                                    let full = entry_full_path_string(e);
-                                    let name = entry_name_string(e);
-                                    let batch_targets_clone = batch_targets.clone();
+                                if let Some((ref full, ref name)) = row_entry_info {
+                                    let act = &mut row_action;
                                     resp.context_menu(|ui| {
-                                        if batch_mode {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "批量模式：已勾选 {checked_count} 项"
-                                                ))
-                                                .strong(),
-                                            );
-                                            ui.separator();
-
-                                            // 批量允许的操作：批量复制、批量重命名、移至回收站
-                                            if ui
-                                                .button(format!("批量复制 ({checked_count} 项)"))
-                                                .clicked()
-                                            {
-                                                let paths: Vec<String> = batch_targets_clone
-                                                    .iter()
-                                                    .map(|(p, _)| p.clone())
-                                                    .collect();
-                                                pending_copy_files = Some(paths);
-                                                ui.close_menu();
-                                            }
-                                            if ui
-                                                .button(format!(
-                                                    "批量重命名 ({checked_count} 项)..."
-                                                ))
-                                                .clicked()
-                                            {
-                                                pending_open_rename =
-                                                    Some(batch_targets_clone.clone());
-                                                ui.close_menu();
-                                            }
-                                            let del_label = if SAFE_READONLY_MODE {
-                                                format!(
-                                                    "批量移至回收站 ({checked_count} 项，只读锁定)"
-                                                )
-                                            } else {
-                                                format!("批量移至回收站 ({checked_count} 项)")
-                                            };
-                                            if ui.button(del_label).clicked() {
-                                                let paths: Vec<String> = batch_targets_clone
-                                                    .iter()
-                                                    .map(|(p, _)| p.clone())
-                                                    .collect();
-                                                pending_trash = Some(paths);
-                                                ui.close_menu();
-                                            }
-
-                                            ui.separator();
-                                            // 单文件专属操作在批量勾选模式下灰色屏蔽
-                                            ui.add_enabled(false, egui::Button::new("打开 (Enter)"));
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Button::new("用资源管理器打开 (Ctrl+Shift+O)"),
-                                            );
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Button::new("复制完整路径 (Ctrl+C)"),
-                                            );
-                                            ui.add_enabled(false, egui::Button::new("粘贴到此处"));
-
-                                            ui.separator();
-                                            if ui.button("清空勾选").clicked() {
-                                                pending_clear_checks = true;
-                                                ui.close_menu();
-                                            }
-                                        } else {
-                                            // 单文件右键菜单
-                                            if ui.button("打开 (Enter)").clicked() {
-                                                pending_open = Some(full.clone());
-                                                ui.close_menu();
-                                            }
-                                            if ui
-                                                .button("用资源管理器打开 (Ctrl+Shift+O)")
-                                                .clicked()
-                                            {
-                                                pending_reveal = Some(full.clone());
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("复制完整路径 (Ctrl+C)").clicked() {
-                                                pending_copy_paths = Some(vec![full.clone()]);
-                                                ui.close_menu();
-                                            }
-                                            ui.separator();
-                                            if ui.button("复制文件").clicked() {
-                                                pending_copy_files = Some(vec![full.clone()]);
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("重命名...").clicked() {
-                                                pending_open_rename =
-                                                    Some(vec![(full.clone(), name.clone())]);
-                                                ui.close_menu();
-                                            }
-                                            let paste_label = if SAFE_READONLY_MODE {
-                                                "粘贴到此处 (只读锁定)"
-                                            } else {
-                                                "粘贴到此处"
-                                            };
-                                            if ui.button(paste_label).clicked() {
-                                                pending_paste_target = Some(full.clone());
-                                                ui.close_menu();
-                                            }
-                                            ui.separator();
-                                            let del_label = if SAFE_READONLY_MODE {
-                                                "移至回收站 (已由只读模式锁定)"
-                                            } else {
-                                                "移至回收站 (Delete)"
-                                            };
-                                            if ui.button(del_label).clicked() {
-                                                pending_trash = Some(vec![full.clone()]);
-                                                ui.close_menu();
-                                            }
-                                        }
+                                        show_row_context_menu(
+                                            ui,
+                                            batch_mode,
+                                            checked_count,
+                                            &batch_targets,
+                                            full,
+                                            name,
+                                            act,
+                                        );
                                     });
+                                }
+
+                                match row_action {
+                                    RowMenuAction::None => {}
+                                    RowMenuAction::Open(p) => pending_open = Some(p),
+                                    RowMenuAction::Reveal(p) => pending_reveal = Some(p),
+                                    RowMenuAction::CopyPaths(ps) => pending_copy_paths = Some(ps),
+                                    RowMenuAction::CopyFiles(ps) => pending_copy_files = Some(ps),
+                                    RowMenuAction::Paste(p) => pending_paste_target = Some(p),
+                                    RowMenuAction::OpenRename(ts) => pending_open_rename = Some(ts),
+                                    RowMenuAction::Trash(ps) => pending_trash = Some(ps),
+                                    RowMenuAction::ClearChecks => pending_clear_checks = true,
                                 }
                             });
                         });
@@ -1094,6 +1124,20 @@ impl RsSearchApp {
         if pending_clear_checks {
             self.checked_rows.clear();
         }
+        if pending_check_batch_50 && self.controller.total > 0 {
+            let start = first_visible_row
+                .unwrap_or(0)
+                .min(self.controller.total.saturating_sub(1));
+            let end = start.saturating_add(50).min(self.controller.total);
+            self.checked_rows.clear();
+            self.selected_rows.clear();
+            self.anchor_row = None;
+            for idx in start..end {
+                self.checked_rows.insert(idx);
+                self.controller.ensure_page(idx / (PAGE_SIZE as u64));
+            }
+            self.set_toast(format!("已勾选 {} 项（单次上限 50 项）", end - start));
+        }
         for (row_idx, checked) in toggle_check_rows {
             if checked {
                 self.checked_rows.insert(row_idx);
@@ -1117,9 +1161,12 @@ impl RsSearchApp {
             {
                 self.inline_path_select = None;
             }
-            // 批量勾选模式下点击行文字不触发单选变蓝，保持单选/批量两种模式边界清晰
+            // 批量勾选模式下点击行文字（非复选框）：退出批量模式并单选该行
             if !self.checked_rows.is_empty() {
-                // no-op: 仅通过复选框或“清空勾选”改变批量选中集
+                self.checked_rows.clear();
+                self.selected_rows.clear();
+                self.selected_rows.insert(row_idx);
+                self.anchor_row = Some(row_idx);
             } else if shift {
                 if let Some(anchor) = self.anchor_row {
                     let (lo, hi) = if anchor <= row_idx {
@@ -1325,6 +1372,113 @@ impl eframe::App for RsSearchApp {
         self.render_status_bar(ctx);
         self.render_results_table(ctx);
         self.render_batch_rename_dialog(ctx);
+    }
+}
+
+enum RowMenuAction {
+    None,
+    Open(String),
+    Reveal(String),
+    CopyPaths(Vec<String>),
+    CopyFiles(Vec<String>),
+    Paste(String),
+    OpenRename(Vec<(String, String)>),
+    Trash(Vec<String>),
+    ClearChecks,
+}
+
+fn show_row_context_menu(
+    ui: &mut egui::Ui,
+    batch_mode: bool,
+    checked_count: usize,
+    batch_targets: &[(String, String)],
+    full: &str,
+    name: &str,
+    action: &mut RowMenuAction,
+) {
+    if batch_mode {
+        ui.label(RichText::new(format!("批量模式：已勾选 {checked_count} 项")).strong());
+        ui.separator();
+
+        if ui
+            .button(format!("批量复制 ({checked_count} 项)"))
+            .clicked()
+        {
+            *action = RowMenuAction::CopyFiles(batch_targets.iter().map(|(p, _)| p.clone()).collect());
+            ui.close_menu();
+        }
+        if ui
+            .button(format!("批量重命名 ({checked_count} 项)..."))
+            .clicked()
+        {
+            *action = RowMenuAction::OpenRename(batch_targets.to_vec());
+            ui.close_menu();
+        }
+        let del_label = if SAFE_READONLY_MODE {
+            format!("批量移至回收站 ({checked_count} 项，只读锁定)")
+        } else {
+            format!("批量移至回收站 ({checked_count} 项)")
+        };
+        if ui.button(del_label).clicked() {
+            *action = RowMenuAction::Trash(batch_targets.iter().map(|(p, _)| p.clone()).collect());
+            ui.close_menu();
+        }
+
+        ui.separator();
+        ui.add_enabled(false, egui::Button::new("打开 (Enter)"));
+        ui.add_enabled(
+            false,
+            egui::Button::new("用资源管理器打开 (Ctrl+Shift+O)"),
+        );
+        ui.add_enabled(false, egui::Button::new("复制完整路径 (Ctrl+C)"));
+        ui.add_enabled(false, egui::Button::new("粘贴到此处"));
+
+        ui.separator();
+        if ui.button("清空勾选").clicked() {
+            *action = RowMenuAction::ClearChecks;
+            ui.close_menu();
+        }
+    } else {
+        if ui.button("打开 (Enter)").clicked() {
+            *action = RowMenuAction::Open(full.to_owned());
+            ui.close_menu();
+        }
+        if ui.button("用资源管理器打开 (Ctrl+Shift+O)").clicked() {
+            *action = RowMenuAction::Reveal(full.to_owned());
+            ui.close_menu();
+        }
+        if ui.button("复制完整路径 (Ctrl+C)").clicked() {
+            *action = RowMenuAction::CopyPaths(vec![full.to_owned()]);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("复制文件").clicked() {
+            *action = RowMenuAction::CopyFiles(vec![full.to_owned()]);
+            ui.close_menu();
+        }
+        if ui.button("重命名...").clicked() {
+            *action = RowMenuAction::OpenRename(vec![(full.to_owned(), name.to_owned())]);
+            ui.close_menu();
+        }
+        let paste_label = if SAFE_READONLY_MODE {
+            "粘贴到此处 (只读锁定)"
+        } else {
+            "粘贴到此处"
+        };
+        if ui.button(paste_label).clicked() {
+            *action = RowMenuAction::Paste(full.to_owned());
+            ui.close_menu();
+        }
+        ui.separator();
+        let del_label = if SAFE_READONLY_MODE {
+            "移至回收站 (已由只读模式锁定)"
+        } else {
+            "移至回收站 (Delete)"
+        };
+        if ui.button(del_label).clicked() {
+            *action = RowMenuAction::Trash(vec![full.to_owned()]);
+            ui.close_menu();
+        }
     }
 }
 
