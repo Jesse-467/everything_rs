@@ -493,8 +493,8 @@ impl RsSearchApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(format!("热键 {}", self.desktop.hotkey_label)).weak());
 
-                        if self.query.filter != BuiltinFilter::All {
-                            if ui
+                        if self.query.filter != BuiltinFilter::All
+                            && ui
                                 .small_button(format!("筛选:{} ×", self.query.filter.label()))
                                 .on_hover_text("点击关闭筛选器")
                                 .clicked()
@@ -502,9 +502,8 @@ impl RsSearchApp {
                                 self.query.filter = BuiltinFilter::All;
                                 self.trigger_search_now();
                             }
-                        }
-                        if self.query.match_path {
-                            if ui
+                        if self.query.match_path
+                            && ui
                                 .small_button("全路径 ×")
                                 .on_hover_text("点击关闭全路径匹配")
                                 .clicked()
@@ -512,9 +511,8 @@ impl RsSearchApp {
                                 self.query.match_path = false;
                                 self.trigger_search_now();
                             }
-                        }
-                        if self.query.case_sensitive {
-                            if ui
+                        if self.query.case_sensitive
+                            && ui
                                 .small_button("区分大小写 ×")
                                 .on_hover_text("点击关闭区分大小写")
                                 .clicked()
@@ -522,9 +520,8 @@ impl RsSearchApp {
                                 self.query.case_sensitive = false;
                                 self.trigger_search_now();
                             }
-                        }
-                        if self.query.use_regex {
-                            if ui
+                        if self.query.use_regex
+                            && ui
                                 .small_button("正则 ×")
                                 .on_hover_text("点击关闭正则模式")
                                 .clicked()
@@ -532,7 +529,6 @@ impl RsSearchApp {
                                 self.query.use_regex = false;
                                 self.trigger_search_now();
                             }
-                        }
                     });
                 });
             });
@@ -552,6 +548,14 @@ impl RsSearchApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
+                let base_color = ui.visuals().text_color();
+                let weak_color = ui.visuals().weak_text_color();
+                let highlight_color = if ui.visuals().dark_mode {
+                    Color32::from_rgb(0xFF, 0xD5, 0x4F)
+                } else {
+                    Color32::from_rgb(0x0D, 0x47, 0xA1)
+                };
+
                 let mut builder = TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
@@ -593,14 +597,6 @@ impl RsSearchApp {
                         });
                     })
                     .body(|body| {
-                        let base_color = ui.visuals().text_color();
-                        let weak_color = ui.visuals().weak_text_color();
-                        let highlight_color = if ui.visuals().dark_mode {
-                            Color32::from_rgb(0xFF, 0xD5, 0x4F)
-                        } else {
-                            Color32::from_rgb(0x0D, 0x47, 0xA1)
-                        };
-
                         // 百万级虚拟滚动核心：仅遍历当前视口内可见的几十行
                         body.rows(ROW_HEIGHT, total_rows, |mut row| {
                             let row_idx = row.index() as u64;
@@ -664,7 +660,7 @@ impl RsSearchApp {
                             let resp = row.response();
                             if resp.clicked() {
                                 let (ctrl, shift) =
-                                    ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                    ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                                 clicked_row_event = Some((row_idx, ctrl, shift));
                             }
                             if resp.double_clicked() {
@@ -983,7 +979,7 @@ fn format_thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

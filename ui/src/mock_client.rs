@@ -371,15 +371,15 @@ fn eval_program(ops: &[CompiledOp], rec: &MockRecord, stack: &mut Vec<bool>) -> 
             CompiledOp::Size(range) => {
                 let ok_start = range
                     .start_inclusive
-                    .map_or(true, |s| rec.size_bytes >= s);
-                let ok_end = range.end_exclusive.map_or(true, |e| rec.size_bytes < e);
+                    .is_none_or(|s| rec.size_bytes >= s);
+                let ok_end = range.end_exclusive.is_none_or(|e| rec.size_bytes < e);
                 stack.push(ok_start && ok_end);
             }
             CompiledOp::Modified(range) => {
                 let ok_start = range
                     .start_inclusive
-                    .map_or(true, |s| rec.modified_utc >= s);
-                let ok_end = range.end_exclusive.map_or(true, |e| rec.modified_utc < e);
+                    .is_none_or(|s| rec.modified_utc >= s);
+                let ok_end = range.end_exclusive.is_none_or(|e| rec.modified_utc < e);
                 stack.push(ok_start && ok_end);
             }
             CompiledOp::Kind(kind) => {
