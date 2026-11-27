@@ -791,8 +791,12 @@ impl RsSearchApp {
                             body.rows(ROW_HEIGHT, total_rows, |mut row| {
                                 let row_idx = row.index() as u64;
                                 let is_checked = self.checked_rows.contains(&row_idx);
-                                let is_selected =
-                                    is_checked || self.selected_rows.contains(&row_idx);
+                                // 互斥高亮：批量模式下仅复选框勾选行变蓝，单选模式下仅单选行变蓝，杜绝歧义
+                                let is_selected = if batch_mode {
+                                    is_checked
+                                } else {
+                                    self.selected_rows.contains(&row_idx)
+                                };
                                 row.set_selected(is_selected);
 
                                 let page_idx = row_idx / (PAGE_SIZE as u64);
@@ -1093,6 +1097,9 @@ impl RsSearchApp {
         for (row_idx, checked) in toggle_check_rows {
             if checked {
                 self.checked_rows.insert(row_idx);
+                // 进入批量模式时清空此前单选高亮，避免出现“未勾选却变蓝”的歧义行
+                self.selected_rows.clear();
+                self.anchor_row = None;
             } else {
                 self.checked_rows.remove(&row_idx);
             }
@@ -1110,7 +1117,10 @@ impl RsSearchApp {
             {
                 self.inline_path_select = None;
             }
-            if shift {
+            // 批量勾选模式下点击行文字不触发单选变蓝，保持单选/批量两种模式边界清晰
+            if !self.checked_rows.is_empty() {
+                // no-op: 仅通过复选框或“清空勾选”改变批量选中集
+            } else if shift {
                 if let Some(anchor) = self.anchor_row {
                     let (lo, hi) = if anchor <= row_idx {
                         (anchor, row_idx)
