@@ -1,0 +1,9 @@
+[package]
+name = "rs-service"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rs-protocol.workspace = true
+rs-index-core.workspace = true

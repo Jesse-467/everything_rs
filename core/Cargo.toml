@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/protocol", "crates/core", "crates/service", "crates/sdk", "crates/cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+rs-protocol = { path = "crates/protocol" }
+rs-index-core = { path = "crates/core" }
+rs-sdk = { path = "crates/sdk" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
