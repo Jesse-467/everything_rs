@@ -31,7 +31,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # 单 exe 多入口打包：Windows 下内嵌 rs-service 库，源码层仍与 core/ 保持严格解耦
 [target.'cfg(windows)'.dependencies]
 rs-service = { path = "../core/crates/service" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

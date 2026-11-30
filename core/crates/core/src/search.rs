@@ -25,7 +25,7 @@ fn inside<T: Ord>(v: &T, r: &HalfOpen<T>) -> bool {
 }
 
 enum TextMatcher {
-    AsciiContains(Finder<'static>),
+    AsciiContains(Box<Finder<'static>>),
     Regex(Regex, MatchMode),
 }
 enum Leaf {
@@ -103,7 +103,7 @@ impl Plan {
                     && !pattern.is_empty()
                 {
                     let finder = Finder::new(pattern.as_bytes()).into_owned();
-                    Leaf::Text(*field, TextMatcher::AsciiContains(finder))
+                    Leaf::Text(*field, TextMatcher::AsciiContains(Box::new(finder)))
                 } else {
                     let source = match mode {
                         MatchMode::Regex => pattern.clone(),

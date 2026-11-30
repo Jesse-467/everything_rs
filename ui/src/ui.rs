@@ -29,6 +29,13 @@ use crate::storage::{Bookmark, PersistedState};
 const DEBOUNCE_MS: u64 = 90;
 const ROW_HEIGHT: f32 = 20.0;
 
+struct InlinePathSelect {
+    row_idx: u64,
+    original: String,
+    buffer: String,
+    just_opened: bool,
+}
+
 pub struct RsSearchApp {
     controller: SearchController,
     desktop: DesktopIntegration,
@@ -1614,3 +1621,15 @@ fn show_row_context_menu(
     }
 }
 
+fn sort_header_button(ui: &mut egui::Ui, label: &str, field: SortField, current: Sort) -> bool {
+    let text = if current.field == field {
+        match current.direction {
+            Direction::Asc => format!("{label} ▲"),
+            Direction::Desc => format!("{label} ▼"),
+        }
+    } else {
+        label.to_owned()
+    };
+    ui.add(egui::Button::new(RichText::new(text).strong()).frame(false))
+        .clicked()
+}
