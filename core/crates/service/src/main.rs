@@ -7,6 +7,7 @@ fn main() -> std::io::Result<()> {
     let mut scm_mode = false;
     let mut install_mode = false;
     let mut uninstall_mode = false;
+    let mut diagnose_mode = false;
     let mut volume: Option<String> = None;
     let mut all_fixed = false;
     let mut parent_pid: Option<u32> = None;
@@ -29,6 +30,10 @@ fn main() -> std::io::Result<()> {
             }
             "--uninstall-service" => {
                 uninstall_mode = true;
+                i += 1;
+            }
+            "--diagnose" => {
+                diagnose_mode = true;
                 i += 1;
             }
             "--all-fixed" => {
@@ -64,6 +69,9 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    if diagnose_mode {
+        return rs_service::print_diagnose(db_path.as_deref());
+    }
     if install_mode {
         let exe = std::env::current_exe()?;
         let msg = rs_service::install_service(&exe, volume.as_deref(), db_path.as_deref())?;
@@ -86,6 +94,7 @@ fn main() -> std::io::Result<()> {
         rs_service::spawn_parent_watchdog(pid);
     }
 
+    rs_service::logging::init(true);
     rs_service::console_with_db(volume.as_deref(), db_path)
 }
 
@@ -93,7 +102,7 @@ fn main() -> std::io::Result<()> {
 fn usage() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        "用法：rs-service (--console (--volume D:\\ | --all-fixed) [--db-path <path>] [--parent-pid <PID>] | --service-scm | --install-service | --uninstall-service)",
+        "用法：rs-service (--console (--volume D:\\ | --all-fixed) [--db-path <path>] [--parent-pid <PID>] | --service-scm | --install-service | --uninstall-service | --diagnose [--db-path <path>])",
     )
 }
 

@@ -176,3 +176,21 @@ fn run_elevated_blocking(action: &ElevateAction) -> Result<String, String> {
         Ok(ok_msg)
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::quote_win32_arg;
+
+    #[test]
+    fn quote_win32_arg_escapes_spaces_quotes_backslashes_and_shell_metachars() {
+        assert_eq!(quote_win32_arg("--service-console"), "--service-console");
+        assert_eq!(quote_win32_arg(r"C:\Program Files\RsSearch\index.db"), r#""C:\Program Files\RsSearch\index.db""#);
+        assert_eq!(quote_win32_arg(r"D:\"), r"D:\");
+        assert_eq!(quote_win32_arg(r"D:\my dir\"), r#""D:\my dir\\""#);
+        // 含引号与 PowerShell/cmd 元字符的参数必须被安全转义在双引号内
+        let injected = r#"foo" & calc.exe $(whoami)"#;
+        let quoted = quote_win32_arg(injected);
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+        assert!(quoted.contains(r#"""#));
+    }
+}

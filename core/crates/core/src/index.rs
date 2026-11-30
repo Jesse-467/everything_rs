@@ -97,12 +97,130 @@ impl DirectoryBlock {
         String::from_utf16_lossy(&self.name(row)).into()
     }
 }
+const DIR_SHARDS: usize = 64;
+
+#[inline]
+fn shard_index(frn: u64) -> usize {
+    ((frn ^ (frn >> 16) ^ (frn >> 32)) as usize) & (DIR_SHARDS - 1)
+}
+
+/// 64 分片写时复制（CoW）目录表：
+/// - `Clone` 仅复制 64 个 `Arc` 指针（O(64)），彻底消除冷扫发布与 USN 增量更新时的整表深拷贝；
+/// - 修改单个目录仅对所在分片（约 1/64）触发 `Arc::make_mut`，其余 63 个分片零拷贝共享。
+#[derive(Clone)]
+pub struct DirMap {
+    shards: [Arc<HashMap<u64, Arc<DirectoryBlock>>>; DIR_SHARDS],
+    len: usize,
+}
+
+impl Default for DirMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirMap {
+    pub fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::new(HashMap::new())),
+            len: 0,
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        let per = cap.div_ceil(DIR_SHARDS);
+        Self {
+            shards: std::array::from_fn(|_| Arc::new(HashMap::with_capacity(per))),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, frn: &u64) -> Option<&Arc<DirectoryBlock>> {
+        self.shards[shard_index(*frn)].get(frn)
+    }
+
+    pub fn contains_key(&self, frn: &u64) -> bool {
+        self.shards[shard_index(*frn)].contains_key(frn)
+    }
+
+    pub fn insert(&mut self, frn: u64, block: Arc<DirectoryBlock>) -> Option<Arc<DirectoryBlock>> {
+        let prev = Arc::make_mut(&mut self.shards[shard_index(frn)]).insert(frn, block);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    pub fn remove(&mut self, frn: &u64) -> Option<Arc<DirectoryBlock>> {
+        if !self.shards[shard_index(*frn)].contains_key(frn) {
+            return None;
+        }
+        let prev = Arc::make_mut(&mut self.shards[shard_index(*frn)]).remove(frn);
+        if prev.is_some() {
+            self.len -= 1;
+        }
+        prev
+    }
+
+    pub fn get_mut(&mut self, frn: &u64) -> Option<&mut Arc<DirectoryBlock>> {
+        if !self.shards[shard_index(*frn)].contains_key(frn) {
+            return None;
+        }
+        Arc::make_mut(&mut self.shards[shard_index(*frn)]).get_mut(frn)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<DirectoryBlock>)> {
+        self.shards.iter().flat_map(|shard| shard.iter())
+    }
+
+    /// 供测试验证未修改分片的 CoW 零拷贝共享。
+    pub fn shard_ptr_eq(&self, other: &Self, frn: u64) -> bool {
+        let idx = shard_index(frn);
+        Arc::ptr_eq(&self.shards[idx], &other.shards[idx])
+    }
+}
+
+impl std::ops::Index<&u64> for DirMap {
+    type Output = Arc<DirectoryBlock>;
+    fn index(&self, frn: &u64) -> &Self::Output {
+        self.get(frn).expect("dir frn not found")
+    }
+}
+
+impl From<HashMap<u64, Arc<DirectoryBlock>>> for DirMap {
+    fn from(map: HashMap<u64, Arc<DirectoryBlock>>) -> Self {
+        let mut out = Self::with_capacity(map.len());
+        for (k, v) in map {
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
+impl FromIterator<(u64, Arc<DirectoryBlock>)> for DirMap {
+    fn from_iter<T: IntoIterator<Item = (u64, Arc<DirectoryBlock>)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for (k, v) in iter {
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
 #[derive(Clone)]
 pub struct Volume {
     pub id: VolumeId,
     pub mount: Vec<u16>,
     pub root: u64,
-    pub dirs: HashMap<u64, Arc<DirectoryBlock>>,
+    pub dirs: DirMap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]

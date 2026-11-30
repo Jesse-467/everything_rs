@@ -1,7 +1,7 @@
 //! 集成测试从已有目录读取真实元数据，以独立管道名运行，无需管理员权限。
 use crate::{catalog::Catalog, server, storage};
-use rs_index_core::{join_wide, Volume};
-use std::{collections::HashMap, io, os::windows::ffi::OsStrExt, path::Path, sync::Arc};
+use rs_index_core::{join_wide, DirMap, Volume};
+use std::{io, os::windows::ffi::OsStrExt, path::Path, sync::Arc};
 pub async fn serve_test_directory(
     name: &str,
     root: &Path,
@@ -18,7 +18,7 @@ pub async fn serve_test_directory(
         id: loc.id,
         root: loc.root,
         mount: loc.mount.clone(),
-        dirs: HashMap::new(),
+        dirs: DirMap::new(),
     };
     let mut todo = vec![(loc.mount.clone(), loc.root)];
     while let Some((path, id)) = todo.pop() {

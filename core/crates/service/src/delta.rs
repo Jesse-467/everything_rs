@@ -55,7 +55,7 @@ impl Delta {
         source: &impl Metadata,
     ) -> io::Result<()> {
         if !self.links.is_empty() {
-            for (&p, block) in &vol.dirs {
+            for (&p, block) in vol.dirs.iter() {
                 if block.rows.iter().any(|r| self.links.contains(&r.frn)) {
                     self.dirs.insert(p);
                 }
@@ -83,7 +83,7 @@ impl Delta {
 mod tests {
     use super::*;
     use crate::records;
-    use rs_index_core::View;
+    use rs_index_core::{DirMap, View};
     use std::{collections::HashMap, sync::Arc};
     fn dir(entries: &[(u64, &str, u32, u64)]) -> DirectoryBlock {
         let mut b = DirectoryBlock::default();
@@ -117,14 +117,14 @@ mod tests {
             id: [1; 16],
             root: 1,
             mount: vec![68, 58, 92],
-            dirs: HashMap::from([
+            dirs: DirMap::from(HashMap::from([
                 (
                     1,
                     Arc::new(dir(&[(10, "A", DIRECTORY, 0), (20, "B", DIRECTORY, 0)])),
                 ),
                 (10, Arc::new(dir(&[(42, "old", 0, 3)]))),
                 (20, Arc::new(dir(&[]))),
-            ]),
+            ])),
         };
         let old = v.clone();
         let mut links = HardLinks::build(&mut v, |_| None);
@@ -184,7 +184,7 @@ mod tests {
             id: [1; 16],
             root: 1,
             mount: vec![68, 58, 92],
-            dirs: HashMap::from([(1, Arc::new(dir(&[(42, "log", 0, 3)])))]),
+            dirs: DirMap::from(HashMap::from([(1, Arc::new(dir(&[(42, "log", 0, 3)])))]),
         };
         let old = volume.clone();
         let mut links = HardLinks::build(&mut volume, |_| None);

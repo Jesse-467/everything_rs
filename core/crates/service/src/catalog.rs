@@ -4,11 +4,12 @@ use crate::{
     persist::{self, PersistedVolume},
     records,
     storage::{self, Location, Source},
+    telemetry,
 };
-use rs_index_core::{check_cancel, DirectoryBlock, Volume};
+use rs_index_core::{check_cancel, DirMap, DirectoryBlock, Volume};
 use rs_protocol::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::{
@@ -275,8 +276,9 @@ impl Catalog {
                 .collect()
         };
         if let Err(e) = persist::save_all(path, snapshots) {
-            eprintln!("写入索引缓存 {} 失败：{e}", path.display());
+            tracing::error!(path = %path.display(), error = %e, "写入索引缓存失败");
         }
+        let _ = telemetry::global().save_to_file(&telemetry::default_telemetry_path());
     }
     #[cfg(feature = "integration-fixture")]
     pub fn fixture(location: Location, volume: Volume) -> Arc<Self> {
@@ -355,12 +357,18 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
     }) {
         match saved.into_volume(s.location.mount.clone()) {
             Ok((v, _jid, next_usn)) => {
-                eprintln!(
-                    "{} 命中 .db 缓存（{} 个目录块），从 USN {} 增量续传。",
-                    String::from_utf16_lossy(&s.location.mount),
-                    v.dirs.len(),
-                    next_usn
+                let mount_str = String::from_utf16_lossy(&s.location.mount);
+                tracing::info!(
+                    volume = %mount_str,
+                    dirs = v.dirs.len(),
+                    next_usn,
+                    "命中 .db 缓存，开始 USN 增量续传"
                 );
+                telemetry::global().update_volume(&mount_str, |m| {
+                    m.resumed_from_db = true;
+                    m.phase = "CatchingUp".to_owned();
+                    m.dir_count = v.dirs.len();
+                });
                 (v, next_usn, true)
             }
             Err(_) => {
@@ -368,7 +376,7 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                     id: s.location.id,
                     mount: s.location.mount.clone(),
                     root: s.location.root,
-                    dirs: HashMap::new(),
+                    dirs: DirMap::new(),
                 };
                 (v, mark.next, false)
             }
@@ -378,7 +386,7 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
             id: s.location.id,
             mount: s.location.mount.clone(),
             root: s.location.root,
-            dirs: HashMap::new(),
+            dirs: DirMap::new(),
         };
         (v, mark.next, false)
     };
@@ -398,14 +406,30 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
             false,
         );
     } else {
+        let mount_str = String::from_utf16_lossy(&s.location.mount);
         db.set(i, initial(), true);
+        let t_enum = Instant::now();
         let dir_ids = s.mft(|| db.stop.load(Ordering::Relaxed))?;
+        let enum_ms = t_enum.elapsed().as_millis() as u64;
+        tracing::info!(
+            volume = %mount_str,
+            mft_dirs = dir_ids.len(),
+            elapsed_ms = enum_ms,
+            "MFT 枚举完成，开始目录水合"
+        );
+        telemetry::global().update_volume(&mount_str, |m| {
+            m.phase = "Hydrating".to_owned();
+            m.enumerate_ms = enum_ms;
+        });
         let mut loading = initial();
         loading.phase = Phase::Hydrating;
         db.set(i, loading, false);
+        let t_hydrate = Instant::now();
         let mut todo: Vec<u64> = dir_ids.into_iter().collect();
         let mut visited = HashSet::new();
         let mut last_publish = Instant::now();
+        let mut published_once = false;
+        let mut dirs_since_publish = 0usize;
         while let Some(id) = todo.pop() {
             if db.stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -426,6 +450,7 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                     }
                     blocked.remove(&id);
                     vol.dirs.insert(id, Arc::new(block));
+                    dirs_since_publish += 1;
                 }
                 Err(e) if storage::inaccessible(&e) && id != vol.root => {
                     vol.dirs.remove(&id);
@@ -437,8 +462,14 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                 }
                 Err(e) => return Err(e),
             }
-            // 冷扫期间每 300ms 增量发布一次当前已扫目录，避免启动长时间白屏
-            if !vol.dirs.is_empty() && last_publish.elapsed() >= Duration::from_millis(300) {
+            // 自适应节流增量发布：首次 250ms 快速出首屏，后续满 500ms 且新增 ≥256 目录块才发布；
+            // 配合 64 分片 DirMap，每次发布仅 O(64) 指针复制，同时避免频繁刷新 generation。
+            let should_publish = if !published_once {
+                !vol.dirs.is_empty() && last_publish.elapsed() >= Duration::from_millis(250)
+            } else {
+                dirs_since_publish >= 256 && last_publish.elapsed() >= Duration::from_millis(500)
+            };
+            if should_publish {
                 db.set(
                     i,
                     Slot {
@@ -451,14 +482,30 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                     },
                     false,
                 );
+                published_once = true;
+                dirs_since_publish = 0;
                 last_publish = Instant::now();
             }
         }
+        let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
+        telemetry::global().update_volume(&mount_str, |m| {
+            m.hydrate_ms = hydrate_ms;
+            m.dir_count = vol.dirs.len();
+        });
+        tracing::info!(
+            volume = %mount_str,
+            dirs = vol.dirs.len(),
+            elapsed_ms = hydrate_ms,
+            "目录水合完成，进入 USN 追平"
+        );
     }
 
     let mut links = HardLinks::build(&mut vol, |id| s.file_metadata(id).ok());
     let mut working = Arc::new(vol);
+    let mount_str = String::from_utf16_lossy(&s.location.mount);
     let mut last_saved = Instant::now();
+    let mut last_telemetry_flush = Instant::now();
+    let t_catchup = Instant::now();
     let mut first = true;
     let mut retry_at = Instant::now() + Duration::from_secs(60);
     let mut retry_offset = 0usize;
@@ -480,6 +527,8 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
         if head.id != mark.id || cursor < head.first.max(head.lowest_valid) || cursor > head.next {
             return Err(io::Error::other("USN 日志世代或范围已改变"));
         }
+        let backlog = head.next.saturating_sub(cursor);
+        let t_batch = Instant::now();
         let mut delta = Delta::default();
         if Instant::now() >= retry_at {
             let mut ids: Vec<_> = blocked.iter().copied().collect();
@@ -515,6 +564,7 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                 s,
             )?;
         }
+        let batch_ms = t_batch.elapsed().as_millis() as u64;
         if first || changed_state || db.state.read().unwrap().slots[i].next != cursor {
             db.set(
                 i,
@@ -528,19 +578,36 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
                 },
                 revoke,
             );
+            telemetry::global().update_volume(&mount_str, |m| {
+                m.phase = "Ready".to_owned();
+                m.dir_count = working.dirs.len();
+                m.usn_backlog = backlog;
+                m.last_usn_batch_ms = batch_ms;
+                m.usn_batches_total += 1;
+                m.last_error = None;
+                if first {
+                    m.catchup_ms = t_catchup.elapsed().as_millis() as u64;
+                }
+            });
             if first {
-                eprintln!(
-                    "{} 已就绪，{} 个目录块。",
-                    String::from_utf16_lossy(&s.location.mount),
-                    working.dirs.len()
+                tracing::info!(
+                    volume = %mount_str,
+                    dirs = working.dirs.len(),
+                    catchup_ms = t_catchup.elapsed().as_millis() as u64,
+                    "卷索引已就绪"
                 );
                 db.save_snapshot();
                 last_saved = Instant::now();
+                last_telemetry_flush = Instant::now();
             } else if changed_state && last_saved.elapsed() >= Duration::from_secs(60) {
                 db.save_snapshot();
                 last_saved = Instant::now();
+                last_telemetry_flush = Instant::now();
             }
             first = false;
+        } else if last_telemetry_flush.elapsed() >= Duration::from_secs(15) {
+            let _ = telemetry::global().save_to_file(&telemetry::default_telemetry_path());
+            last_telemetry_flush = Instant::now();
         }
         thread::sleep(Duration::from_millis(200))
     }
@@ -565,7 +632,12 @@ fn worker(db: &Catalog, i: usize, s: &Source, mut initial_cache: Option<Persiste
             };
             slot.issue = Some(code(&e));
             db.set(i, slot, true);
-            eprintln!("{}：{e}", String::from_utf16_lossy(&s.location.mount));
+            let mount_str = String::from_utf16_lossy(&s.location.mount);
+            tracing::error!(volume = %mount_str, permanent, error = %e, "卷索引工作线程异常");
+            telemetry::global().update_volume(&mount_str, |m| {
+                m.phase = if permanent { "Offline" } else { "Rebuilding" }.to_owned();
+                m.last_error = Some(e.to_string());
+            });
             if permanent {
                 return;
             }

@@ -35,8 +35,9 @@ fn try_dispatch_service_mode(args: &[String]) -> Option<i32> {
     let is_console = args.iter().any(|a| a == "--service-console");
     let is_install = args.iter().any(|a| a == "--install-service");
     let is_uninstall = args.iter().any(|a| a == "--uninstall-service");
+    let is_diagnose = args.iter().any(|a| a == "--diagnose");
 
-    if !is_scm && !is_console && !is_install && !is_uninstall {
+    if !is_scm && !is_console && !is_install && !is_uninstall && !is_diagnose {
         return None;
     }
 
@@ -54,7 +55,9 @@ fn try_dispatch_service_mode(args: &[String]) -> Option<i32> {
         .and_then(|w| w[1].parse::<u32>().ok())
         .filter(|&p| p != 0);
 
-    let res = if is_install {
+    let res = if is_diagnose {
+        rs_service::print_diagnose(db_path.as_deref())
+    } else if is_install {
         std::env::current_exe()
             .and_then(|exe| rs_service::install_service(&exe, volume.as_deref(), db_path.as_deref()))
             .map(|_| ())
@@ -66,6 +69,7 @@ fn try_dispatch_service_mode(args: &[String]) -> Option<i32> {
         if let Some(pid) = parent_pid {
             rs_service::spawn_parent_watchdog(pid);
         }
+        rs_service::logging::init(false);
         rs_service::console_with_db(volume.as_deref(), db_path)
     };
 

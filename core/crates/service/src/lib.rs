@@ -1,15 +1,20 @@
 //! 服务启动策略，供 SCM 系统服务、单文件多入口与调试控制台共用。
 #![deny(unsafe_code)]
 
+pub mod logging;
+#[allow(unsafe_code)]
+pub mod persist;
+pub mod telemetry;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod diagnose;
+
 #[cfg(windows)]
 mod catalog;
 #[cfg(windows)]
 mod delta;
 #[cfg(windows)]
 mod hardlinks;
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod persist;
 #[cfg(windows)]
 mod records;
 #[cfg(windows)]
@@ -23,6 +28,10 @@ mod server;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod storage;
+#[cfg(windows)]
+pub use diagnose::print_diagnose;
+#[cfg(windows)]
+pub use logging::default_log_dir;
 #[cfg(windows)]
 pub use scm::{
     default_db_path, default_program_data_dir, install_service, run_scm, spawn_parent_watchdog,

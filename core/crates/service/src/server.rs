@@ -1,6 +1,6 @@
 use crate::{
     catalog::{code, Catalog},
-    security, storage,
+    security, storage, telemetry,
 };
 use rs_index_core::{check_cancel, Hit, QueryResult, View};
 use rs_protocol::*;
@@ -93,8 +93,10 @@ fn search(
         .filter(|c| c.scope == scope && c.epoch == cut.epoch)
         .map(|c| (c.generation, c.view.clone()));
     let view = if let Some((_, view)) = cached.as_ref().filter(|(g, _)| *g == cut.generation) {
+        telemetry::global().record_view_cache(true);
         view.clone()
     } else {
+        telemetry::global().record_view_cache(false);
         let locations: Vec<_> = cut
             .volumes
             .iter()
@@ -108,8 +110,11 @@ fn search(
                         cancel,
                         cached.as_ref().map(|(_, v)| v.as_ref()),
                         |vi, frn, path, block| {
-                            storage::visibility(path, locations[vi], frn, block, cancel)
-                                .map_err(io_fault)
+                            let t_vis = Instant::now();
+                            let res = storage::visibility(path, locations[vi], frn, block, cancel)
+                                .map_err(io_fault);
+                            telemetry::global().record_visibility_enum(t_vis.elapsed());
+                            res
                         },
                     )
                 })
@@ -339,7 +344,13 @@ async fn connection(
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let resp = match req {
-                Request::Search(q) => search(&db, &session, q, &cancel, &token),
+                Request::Search(q) => {
+                    let t_search = Instant::now();
+                    let res = search(&db, &session, q, &cancel, &token);
+                    let cancelled = matches!(&res, Err(f) if f.code == ErrorCode::CANCELLED);
+                    telemetry::global().record_search(t_search.elapsed(), res.is_ok(), cancelled);
+                    res
+                }
                 Request::FetchPage(p) => page(&db, &session, p, &cancel, &token),
                 Request::Status => token
                     .run(|| Response::Status(db.status(&scope(&db, &[]))))
@@ -361,7 +372,7 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     let mut next = security::listener(name, true, fixture)?;
     if !fixture {
-        eprintln!("正在监听 {name}，仅使用内存。按 Ctrl+C 退出。");
+        tracing::info!(pipe = name, "命名管道服务已开始监听");
     }
     let clients = Arc::new(Semaphore::new(32));
     let workers = Arc::new(Semaphore::new(8));

@@ -21,7 +21,7 @@ impl HardLinks {
     pub fn build(vol: &mut Volume, mut metadata: impl FnMut(u64) -> Option<(u64, i64)>) -> Self {
         let mut first = HashMap::new();
         let mut parents = HashMap::new();
-        for (&parent, b) in &vol.dirs {
+        for (&parent, b) in vol.dirs.iter() {
             for row in &b.rows {
                 if row.directory() {
                     continue;

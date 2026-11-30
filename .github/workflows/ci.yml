@@ -37,4 +37,5 @@ jobs:
         working-directory: ui
         run: |
           cargo clippy
+          cargo test
           cargo build --release

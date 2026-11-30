@@ -201,3 +201,48 @@ impl QueryState {
         Ok(search)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_protocol::{Direction, SortField};
+
+    fn base_query(input: &str) -> QueryState {
+        QueryState {
+            input: input.to_owned(),
+            filter: BuiltinFilter::All,
+            use_regex: false,
+            case_sensitive: false,
+            match_path: false,
+            sort: Sort {
+                field: SortField::IndexOrder,
+                direction: Direction::Asc,
+            },
+        }
+    }
+
+    #[test]
+    fn compiles_path_prefix_and_backslash_auto_fullpath() {
+        let q1 = base_query("path:core/crates").compile().unwrap();
+        assert_eq!(q1.program.len(), 1);
+        match &q1.program[0] {
+            Op::Text { field, mode, pattern } => {
+                assert_eq!(*field, TextField::FullPath);
+                assert_eq!(*mode, MatchMode::Glob);
+                assert_eq!(pattern, "*core*crates*");
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+
+        let q2 = base_query(r"ui\src !test ext:rs").compile().unwrap();
+        assert!(q2.program.iter().any(|op| matches!(
+            op,
+            Op::Text { field: TextField::FullPath, mode: MatchMode::Contains, pattern } if pattern == r"ui\src"
+        )));
+        assert!(q2.program.iter().any(|op| matches!(op, Op::Not)));
+        assert!(q2.program.iter().any(|op| matches!(
+            op,
+            Op::Where(Filter::Extension(ext)) if ext == "rs"
+        )));
+    }
+}

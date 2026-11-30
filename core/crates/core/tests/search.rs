@@ -35,7 +35,7 @@ fn view(hide: bool) -> Arc<View> {
         id: [1; 16],
         root: 1,
         mount: "D:\\".encode_utf16().collect(),
-        dirs: HashMap::from([(1, root), (10, docs), (11, sub)]),
+        dirs: DirMap::from(HashMap::from([(1, root), (10, docs), (11, sub)])),
     });
     Arc::new(
         View::build(vec![vol], &AtomicBool::new(false), |_, frn, _, d| {

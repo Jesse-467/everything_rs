@@ -243,6 +243,8 @@ pub fn uninstall_service(remove_data: bool) -> io::Result<String> {
 
 /// 由 Windows SCM 拉起的主入口（`--service-scm`）。
 pub fn run_scm(drive: Option<String>, db_path: Option<PathBuf>) -> io::Result<()> {
+    crate::logging::init(false);
+    tracing::info!(?drive, ?db_path, "启动 Windows SCM 服务 (Session 0)");
     let _ = SCM_ARGS.set(ScmArgs { drive, db_path });
     let mut name_w = to_wide_null(SERVICE_NAME);
     let table = [

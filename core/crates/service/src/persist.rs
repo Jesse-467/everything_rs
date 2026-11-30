@@ -5,7 +5,7 @@
 //!   不再存在“先删后重命名”的崩溃丢档窗口；
 //! - 损坏告警：魔数/版本/CRC32 校验失败或反序列化失败时输出明确诊断日志并回退全量扫描。
 
-use rs_index_core::{DirectoryBlock, Volume};
+use rs_index_core::{DirMap, DirectoryBlock, Volume};
 use rs_protocol::VolumeId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -46,7 +46,7 @@ pub struct PersistedItem {
 impl PersistedVolume {
     pub fn from_live(vol: &Volume, journal_id: u64, next_usn: i64) -> Self {
         let mut dirs = Vec::with_capacity(vol.dirs.len());
-        for (&dir_frn, block) in &vol.dirs {
+        for (&dir_frn, block) in vol.dirs.iter() {
             let mut items = Vec::with_capacity(block.rows.len());
             for (row_idx, item) in block.rows.iter().enumerate() {
                 items.push(PersistedItem {
@@ -69,7 +69,7 @@ impl PersistedVolume {
     }
 
     pub fn into_volume(self, mount: Vec<u16>) -> io::Result<(Volume, u64, i64)> {
-        let mut dirs = HashMap::with_capacity(self.dirs.len());
+        let mut dirs = DirMap::with_capacity(self.dirs.len());
         for (dir_frn, items) in self.dirs {
             let mut block = DirectoryBlock::default();
             for item in items {
@@ -116,39 +116,30 @@ pub fn load_all(path: &Path) -> HashMap<VolumeId, PersistedVolume> {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
         Err(e) => {
-            eprintln!("读取索引缓存 {} 失败，将回退全量扫描：{e}", path.display());
+            tracing::warn!(path = %path.display(), error = %e, "读取索引缓存失败，将回退全量扫描");
             return HashMap::new();
         }
     };
     if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
-        eprintln!(
-            "索引缓存 {} 文件头无效，将忽略并重建索引",
-            path.display()
-        );
+        tracing::warn!(path = %path.display(), "索引缓存文件头无效，将忽略并重建索引");
         return HashMap::new();
     }
     let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if ver != FORMAT_VERSION {
-        eprintln!(
-            "索引缓存 {} 版本不匹配（实际 v{ver}，期望 v{FORMAT_VERSION}），将重建索引",
-            path.display()
-        );
+        tracing::warn!(path = %path.display(), actual = ver, expected = FORMAT_VERSION, "索引缓存版本不匹配，将重建索引");
         return HashMap::new();
     }
     let expected_crc = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let payload = &bytes[HEADER_LEN..];
     let actual_crc = crc32_ieee(payload);
     if actual_crc != expected_crc {
-        eprintln!(
-            "索引缓存 {} CRC32 校验失败（0x{actual_crc:08x} != 0x{expected_crc:08x}），文件可能已损坏，将回退全量扫描",
-            path.display()
-        );
+        tracing::warn!(path = %path.display(), actual_crc = format_args!("0x{actual_crc:08x}"), expected_crc = format_args!("0x{expected_crc:08x}"), "索引缓存 CRC32 校验失败，文件可能已损坏，将回退全量扫描");
         return HashMap::new();
     }
     match postcard::from_bytes::<DbFile>(payload) {
         Ok(db) => db.volumes.into_iter().map(|v| (v.id, v)).collect(),
         Err(e) => {
-            eprintln!("索引缓存 {} 反序列化失败，将回退全量扫描：{e}", path.display());
+            tracing::warn!(path = %path.display(), error = %e, "索引缓存反序列化失败，将回退全量扫描");
             HashMap::new()
         }
     }
@@ -182,7 +173,7 @@ pub fn save_all(path: &Path, volumes: Vec<PersistedVolume>) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -204,6 +195,98 @@ fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(tmp, dst)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DbInspection {
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub version: Option<u32>,
+    pub crc_valid: bool,
+    pub volume_count: usize,
+    pub error: Option<String>,
+}
+
+/// 供 `rs-service --diagnose` 与安全测试校验 `.db` 文件魔数、版本、CRC32 与反序列化完整性。
+pub fn inspect_db(path: &Path) -> DbInspection {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return DbInspection {
+                exists: false,
+                size_bytes: 0,
+                version: None,
+                crc_valid: false,
+                volume_count: 0,
+                error: None,
+            };
+        }
+        Err(e) => {
+            return DbInspection {
+                exists: false,
+                size_bytes: 0,
+                version: None,
+                crc_valid: false,
+                volume_count: 0,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let size_bytes = bytes.len() as u64;
+    if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
+        return DbInspection {
+            exists: true,
+            size_bytes,
+            version: None,
+            crc_valid: false,
+            volume_count: 0,
+            error: Some("invalid RSDB header magic or truncated file".to_owned()),
+        };
+    }
+    let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if ver != FORMAT_VERSION {
+        return DbInspection {
+            exists: true,
+            size_bytes,
+            version: Some(ver),
+            crc_valid: false,
+            volume_count: 0,
+            error: Some(format!("unsupported version v{ver} (expected v{FORMAT_VERSION})")),
+        };
+    }
+    let expected_crc = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let payload = &bytes[HEADER_LEN..];
+    let actual_crc = crc32_ieee(payload);
+    if actual_crc != expected_crc {
+        return DbInspection {
+            exists: true,
+            size_bytes,
+            version: Some(ver),
+            crc_valid: false,
+            volume_count: 0,
+            error: Some(format!(
+                "CRC32 mismatch (actual=0x{actual_crc:08x}, expected=0x{expected_crc:08x})"
+            )),
+        };
+    }
+    match postcard::from_bytes::<DbFile>(payload) {
+        Ok(db) => DbInspection {
+            exists: true,
+            size_bytes,
+            version: Some(ver),
+            crc_valid: true,
+            volume_count: db.volumes.len(),
+            error: None,
+        },
+        Err(e) => DbInspection {
+            exists: true,
+            size_bytes,
+            version: Some(ver),
+            crc_valid: true,
+            volume_count: 0,
+            error: Some(format!("postcard decode failed: {e}")),
+        },
+    }
 }

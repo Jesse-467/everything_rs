@@ -219,3 +219,28 @@ fn validate_safe_filename(name: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_mode_defaults_true_and_blocks_all_disk_mutations() {
+        set_readonly_mode(true);
+        assert!(is_readonly_mode());
+        let del = move_to_recycle_bin(&[r"C:\nonexistent_audit_file.tmp".to_owned()]);
+        assert!(del.is_err());
+        assert!(del.unwrap_err().contains("SAFE_READONLY_MODE"));
+
+        let ren = batch_rename(&[(
+            r"C:\nonexistent_audit_file.tmp".to_owned(),
+            "renamed.tmp".to_owned(),
+        )]);
+        assert!(ren.is_err());
+        assert!(ren.unwrap_err().contains("SAFE_READONLY_MODE"));
+
+        let paste = paste_clipboard_files(r"C:\nonexistent_dir");
+        assert!(paste.is_err());
+        assert!(paste.unwrap_err().contains("SAFE_READONLY_MODE"));
+    }
+}
