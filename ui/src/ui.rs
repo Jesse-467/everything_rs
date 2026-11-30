@@ -18,7 +18,9 @@ use rs_protocol::{Direction, EntryKind, ErrorCode, FileEntry, Highlight, Sort, S
 
 use crate::actions;
 use crate::client::{SearchClient, SearchController, PAGE_SIZE};
+use crate::dedup::DedupWindow;
 use crate::desktop::{DesktopEvent, DesktopIntegration};
+use crate::preview::PreviewPanel;
 use crate::query::{BuiltinFilter, QueryState};
 use crate::service_launcher::{self, ElevateAction, ServiceScope};
 use crate::storage::{Bookmark, PersistedState};
@@ -100,6 +102,8 @@ pub struct RsSearchApp {
     inline_path_select: Option<InlinePathSelect>,
 
     batch_rename_dialog: Option<BatchRenameDialog>,
+    preview: PreviewPanel,
+    dedup: DedupWindow,
 
     auto_elevate_enabled: bool,
     service_scope: ServiceScope,
@@ -151,6 +155,8 @@ impl RsSearchApp {
             scroll_to_row: None,
             inline_path_select: None,
             batch_rename_dialog: None,
+            preview: PreviewPanel::new(),
+            dedup: DedupWindow::new(),
             auto_elevate_enabled,
             service_scope,
             auto_elevate_attempted: false,
@@ -399,6 +405,7 @@ impl RsSearchApp {
         let search_has_focus = ctx.memory(|m| m.has_focus(search_id));
         let path_select_active = self.inline_path_select.is_some();
         let dialog_open = self.batch_rename_dialog.is_some();
+        let dedup_open = self.dedup.open;
         let total = self.controller.total;
 
         // Ctrl+Q 彻底退出
@@ -409,30 +416,45 @@ impl RsSearchApp {
             std::process::exit(0);
         }
 
-        // Esc：优先关闭重命名弹窗或退出路径只读划词模式，否则隐藏窗口到托盘
+        // Esc：优先关闭重命名弹窗 / 去重窗口 / 路径划词 / 预览内查找 / 预览面板，否则隐藏窗口到托盘
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if dialog_open {
                 self.batch_rename_dialog = None;
+            } else if dedup_open {
+                self.dedup.open = false;
             } else if path_select_active {
                 self.inline_path_select = None;
+            } else if self.preview.find_open {
+                self.preview.close_find();
+            } else if self.preview.open {
+                self.preview.close();
             } else {
                 self.hide_window(ctx);
             }
             return;
         }
 
-        if dialog_open {
+        if dialog_open || dedup_open {
             return;
         }
 
-        // Ctrl+F / Ctrl+L 聚焦搜索框
-        if ctx.input(|i| i.modifiers.ctrl && (i.key_pressed(Key::F) || i.key_pressed(Key::L))) {
+        // Ctrl+F：光标或鼠标在预览面板内时，筛选范围限定为当前预览文件；否则聚焦左上角主搜索框
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F)) {
+            if self.preview.should_capture_ctrl_f(ctx) {
+                self.preview.open_find();
+            } else {
+                self.inline_path_select = None;
+                self.focus_search_next_frame = true;
+            }
+        }
+        // Ctrl+L：始终聚焦左上角主搜索框
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::L)) {
             self.inline_path_select = None;
             self.focus_search_next_frame = true;
         }
 
-        // 路径划词模式下不拦截方向键/Ctrl+C，交由只读 TextEdit 原生处理选词与复制
-        if path_select_active {
+        // 路径划词或预览查找框聚焦时，不拦截方向键/Space/Enter/Ctrl+C
+        if path_select_active || self.preview.has_find_focus(ctx) {
             return;
         }
 
@@ -467,6 +489,11 @@ impl RsSearchApp {
                     ctx.memory_mut(|m| m.surrender_focus(search_id));
                 }
             }
+        }
+
+        // Space（非搜索框聚焦时）：开关右侧极速预览面板
+        if !search_has_focus && ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.preview.toggle();
         }
 
         // Enter：搜索框聚焦时记录历史并立即搜索；否则打开当前选中项
@@ -544,7 +571,7 @@ impl RsSearchApp {
                     // 1. 搜索输入框
                     let edit = egui::TextEdit::singleline(&mut self.query.input)
                         .id(search_id)
-                        .desired_width((ui.available_width() - 510.0).max(90.0))
+                        .desired_width((ui.available_width() - 590.0).max(90.0))
                         .hint_text("输入关键词即时搜索（支持 空格=AND、!取反、ext:pdf、*通配符）");
                     let resp = ui.add(edit);
 
@@ -682,6 +709,22 @@ impl RsSearchApp {
                             }
                         });
                     });
+
+                    if ui
+                        .selectable_label(self.preview.open, "预览")
+                        .on_hover_text("右侧极速预览面板 (Space)")
+                        .clicked()
+                    {
+                        self.preview.toggle();
+                    }
+
+                    if ui
+                        .selectable_label(self.dedup.open, "去重")
+                        .on_hover_text("扫描带括号副本并并发校验 MD5 一键清理")
+                        .clicked()
+                    {
+                        self.dedup.toggle();
+                    }
 
                     // 7. 系统服务管理（安装后永久免 UAC 弹窗 + .db 落盘秒开）
                     if self.auto_elevate_enabled {
@@ -1620,11 +1663,28 @@ impl eframe::App for RsSearchApp {
         // 4. 键盘快捷键
         self.handle_global_shortcuts(ctx, search_id);
 
-        // 5. 渲染三段式紧凑布局（顶搜索栏 + 底状态栏 + 中间百万行虚拟表格）+ 批量重命名弹窗
+        // 5. 同步当前选中项给右侧极速预览面板（SidePanel 必须在 CentralPanel 前渲染）
+        let preview_target = self
+            .anchor_row
+            .or_else(|| self.selected_rows.iter().next().copied())
+            .and_then(|idx| self.controller.get_row(idx))
+            .map(|e| (entry_full_path_string(e), e.kind, e.size_bytes));
+        self.preview.sync_selection(preview_target, ctx);
+
+        // 6. 渲染紧凑布局：顶搜索栏 + 底状态栏 + 右侧预览面板 + 中间百万行虚拟表格 + 弹窗
         self.render_top_bar(ctx, search_id);
         self.render_status_bar(ctx);
+        if let Some(msg) = self.preview.render(ctx) {
+            self.set_toast(msg);
+        }
         self.render_results_table(ctx);
         self.render_batch_rename_dialog(ctx);
+        if let Some((msg, need_refresh)) = self.dedup.render(ctx, &self.controller.client_arc()) {
+            self.set_toast(msg);
+            if need_refresh {
+                self.refresh_current_snapshot();
+            }
+        }
     }
 }
 

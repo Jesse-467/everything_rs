@@ -2,7 +2,9 @@
 
 mod actions;
 mod client;
+mod dedup;
 mod desktop;
+mod preview;
 mod mock_client;
 mod pipe_client;
 mod query;

@@ -325,6 +325,10 @@ impl SearchController {
         }
     }
 
+    pub fn client_arc(&self) -> Arc<dyn SearchClient> {
+        Arc::clone(&self.client)
+    }
+
     pub fn backend_label(&self) -> &'static str {
         self.client.backend_label()
     }
