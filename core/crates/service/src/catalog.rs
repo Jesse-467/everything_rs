@@ -214,13 +214,15 @@ impl Catalog {
                         }
                     };
                     if let Some(data) = &slot.data {
-                        if let Some(j) = head {
-                            if j.id != slot.journal
-                                || slot.next < j.next
-                                || slot.next < j.first.max(j.lowest_valid)
-                            {
-                                waiting = true;
-                                break;
+                        if slot.phase == Phase::Ready {
+                            if let Some(j) = head {
+                                if j.id != slot.journal
+                                    || slot.next < j.next
+                                    || slot.next < j.first.max(j.lowest_valid)
+                                {
+                                    waiting = true;
+                                    break;
+                                }
                             }
                         }
                         volumes.push(data.clone());
@@ -381,19 +383,77 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
         (v, mark.next, false)
     };
 
-    if !resumed {
+    if resumed {
+        // 命中 .db 缓存后毫秒级发布可读快照，前端立刻出首屏，后台继续追平 USN
+        db.set(
+            i,
+            Slot {
+                phase: Phase::CatchingUp,
+                issue: None,
+                data: Some(Arc::new(vol.clone())),
+                journal: mark.id,
+                next: cursor,
+                complete: false,
+            },
+            false,
+        );
+    } else {
         db.set(i, initial(), true);
         let dir_ids = s.mft(|| db.stop.load(Ordering::Relaxed))?;
         let mut loading = initial();
         loading.phase = Phase::Hydrating;
         db.set(i, loading, false);
-        refresh(
-            |id| s.directory(id),
-            &mut vol,
-            dir_ids.into_iter().collect(),
-            &mut blocked,
-            &db.stop,
-        )?;
+        let mut todo: Vec<u64> = dir_ids.into_iter().collect();
+        let mut visited = HashSet::new();
+        let mut last_publish = Instant::now();
+        while let Some(id) = todo.pop() {
+            if db.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            match s.directory(id) {
+                Ok(block) => {
+                    for item in &block.rows {
+                        if item.directory()
+                            && !item.reparse()
+                            && !vol.dirs.contains_key(&item.frn)
+                            && !visited.contains(&item.frn)
+                        {
+                            todo.push(item.frn);
+                        }
+                    }
+                    blocked.remove(&id);
+                    vol.dirs.insert(id, Arc::new(block));
+                }
+                Err(e) if storage::inaccessible(&e) && id != vol.root => {
+                    vol.dirs.remove(&id);
+                    if e.kind() == io::ErrorKind::NotFound {
+                        blocked.remove(&id);
+                    } else {
+                        blocked.insert(id);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            // 冷扫期间每 300ms 增量发布一次当前已扫目录，避免启动长时间白屏
+            if !vol.dirs.is_empty() && last_publish.elapsed() >= Duration::from_millis(300) {
+                db.set(
+                    i,
+                    Slot {
+                        phase: Phase::Hydrating,
+                        issue: None,
+                        data: Some(Arc::new(vol.clone())),
+                        journal: mark.id,
+                        next: cursor,
+                        complete: false,
+                    },
+                    false,
+                );
+                last_publish = Instant::now();
+            }
+        }
     }
 
     let mut links = HardLinks::build(&mut vol, |id| s.file_metadata(id).ok());
@@ -403,9 +463,18 @@ fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> i
     let mut retry_at = Instant::now() + Duration::from_secs(60);
     let mut retry_offset = 0usize;
     let mut buf = vec![0u8; 1024 * 1024];
-    let mut loading = initial();
-    loading.phase = Phase::CatchingUp;
-    db.set(i, loading, false);
+    db.set(
+        i,
+        Slot {
+            phase: Phase::CatchingUp,
+            issue: None,
+            data: Some(working.clone()),
+            journal: mark.id,
+            next: cursor,
+            complete: false,
+        },
+        false,
+    );
     while !db.stop.load(Ordering::Relaxed) {
         let head = s.journal()?;
         if head.id != mark.id || cursor < head.first.max(head.lowest_valid) || cursor > head.next {
