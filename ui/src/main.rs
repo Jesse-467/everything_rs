@@ -77,16 +77,15 @@ fn main() -> eframe::Result<()> {
     }
 
     let use_mock = args.iter().any(|a| a == "--mock");
-    let use_all_fixed = args.iter().any(|a| a == "--all-fixed");
     let volume_arg = args
         .windows(2)
         .find(|w| w[0] == "--volume")
         .map(|w| w[1].clone());
 
-    let service_scope = if use_all_fixed {
-        ServiceScope::AllFixed
+    let service_scope = if let Some(v) = volume_arg {
+        ServiceScope::SingleVolume(v)
     } else {
-        ServiceScope::SingleVolume(volume_arg.unwrap_or_else(|| r"D:\".to_owned()))
+        ServiceScope::AllFixed
     };
 
     let title = if use_mock {
