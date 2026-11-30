@@ -1,5 +1,13 @@
 //! 客户端帧读写。调用方提供已验证服务端身份的管道或用于联调的内存流。
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+mod client;
+#[cfg(windows)]
+pub use client::{PendingSearch, PipeClient};
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_pipe;
 
 use protocol::{wire, Request, RequestId, Response};
 pub use rs_protocol as protocol;

@@ -1,6 +1,11 @@
 //! 内存索引布局与日志恢复条件，可在内存中独立验证。
 #![forbid(unsafe_code)]
 
+mod index;
+mod search;
+pub use index::*;
+pub use search::{search, QueryResult};
+
 pub type ObjectSlot = u32;
 pub type LinkSlot = u32;
 pub const NO_SLOT: u32 = u32::MAX;
@@ -48,7 +53,7 @@ pub enum NameError {
     InvalidReference,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct NameArena {
     slabs: Vec<Vec<u8>>,
 }
@@ -64,7 +69,7 @@ impl NameArena {
             if self.slabs.len() == 1 << 16 {
                 return Err(NameError::ArenaFull);
             }
-            self.slabs.push(Vec::with_capacity(SLAB_BYTES));
+            self.slabs.push(Vec::new());
         }
         let slab_no = self.slabs.len() - 1;
         let slab = &mut self.slabs[slab_no];

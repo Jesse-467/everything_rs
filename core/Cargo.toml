@@ -13,3 +13,5 @@ rs-index-core = { path = "crates/core" }
 rs-sdk = { path = "crates/sdk" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }

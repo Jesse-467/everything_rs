@@ -1,0 +1,430 @@
+use crate::{
+    delta::{Delta, Metadata},
+    hardlinks::HardLinks,
+    records,
+    storage::{self, Location, Source},
+};
+use rs_index_core::{check_cancel, DirectoryBlock, Volume};
+use rs_protocol::*;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Foundation::ERROR_JOURNAL_NOT_ACTIVE;
+
+#[derive(Clone)]
+struct Slot {
+    phase: Phase,
+    issue: Option<ErrorCode>,
+    data: Option<Arc<Volume>>,
+    journal: u64,
+    next: i64,
+    complete: bool,
+}
+struct State {
+    generation: u64,
+    epoch: u64,
+    slots: Vec<Slot>,
+}
+pub struct Catalog {
+    pub locations: Vec<Location>,
+    sources: Vec<Option<Arc<Source>>>,
+    state: RwLock<State>,
+    pub stop: Arc<AtomicBool>,
+}
+pub struct Cut {
+    pub generation: u64,
+    pub epoch: u64,
+    pub volumes: Vec<Arc<Volume>>,
+    pub incomplete: Vec<VolumeId>,
+}
+impl Cut {
+    pub fn still_covers(&self, epoch: u64, volumes: &[Arc<Volume>]) -> bool {
+        self.epoch == epoch
+            && volumes
+                .iter()
+                .all(|v| self.volumes.iter().any(|current| current.id == v.id))
+    }
+}
+fn initial() -> Slot {
+    Slot {
+        phase: Phase::Enumerating,
+        issue: None,
+        data: None,
+        journal: 0,
+        next: 0,
+        complete: false,
+    }
+}
+pub fn code(e: &io::Error) -> ErrorCode {
+    if e.raw_os_error() == Some(ERROR_JOURNAL_NOT_ACTIVE as i32) {
+        ErrorCode::NO_JOURNAL
+    } else if e.kind() == io::ErrorKind::PermissionDenied {
+        ErrorCode::ACCESS_DENIED
+    } else if e.kind() == io::ErrorKind::Unsupported {
+        ErrorCode::UNSUPPORTED_RECORD
+    } else {
+        ErrorCode::VOLUME_UNAVAILABLE
+    }
+}
+impl Catalog {
+    pub fn start(drive: Option<&str>) -> io::Result<Arc<Self>> {
+        let locations = storage::discover(drive)?;
+        if locations.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "没有已挂载的固定 NTFS 卷",
+            ));
+        }
+        if locations.len() > 256 {
+            return Err(io::Error::other("发现的卷数超过 v1 状态容量"));
+        }
+        let mut sources = Vec::new();
+        let mut slots = Vec::new();
+        for loc in &locations {
+            let opened = Source::open(loc.clone()).and_then(|s| {
+                s.journal()?;
+                Ok(Arc::new(s))
+            });
+            match opened {
+                Ok(s) => {
+                    sources.push(Some(s));
+                    slots.push(initial())
+                }
+                Err(e) => {
+                    if drive.is_some() {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "{} 只读打开卷或查询 USN 失败（{:?}）：{e}",
+                                String::from_utf16_lossy(&loc.mount),
+                                code(&e)
+                            ),
+                        ));
+                    }
+                    let mut s = initial();
+                    s.phase = Phase::Offline;
+                    s.issue = Some(code(&e));
+                    slots.push(s);
+                    sources.push(None)
+                }
+            }
+        }
+        let db = Arc::new(Self {
+            locations,
+            sources,
+            state: RwLock::new(State {
+                generation: 0,
+                epoch: 0,
+                slots,
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        for (index, source) in db.sources.iter().enumerate() {
+            if let Some(source) = source.clone() {
+                let db = db.clone();
+                thread::Builder::new()
+                    .name(format!("ntfs-{index}"))
+                    .spawn(move || worker(&db, index, &source))?;
+            }
+        }
+        Ok(db)
+    }
+    fn set(&self, i: usize, slot: Slot, invalidate: bool) {
+        let mut state = self.state.write().unwrap();
+        state.slots[i] = slot;
+        state.generation += 1;
+        if invalidate {
+            state.epoch += 1
+        }
+    }
+    pub fn status(&self, visible: &[usize]) -> Status {
+        let s = self.state.read().unwrap();
+        let volumes = visible
+            .iter()
+            .map(|&i| {
+                let v = &self.locations[i];
+                let slot = &s.slots[i];
+                VolumeStatus {
+                    volume: v.id,
+                    mount: v.mount.clone().try_into().expect("已校验的挂载点"),
+                    phase: slot.phase,
+                    metadata_complete: slot.complete,
+                    issue: slot.issue,
+                }
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("卷数量已受限");
+        Status {
+            generation: s.generation,
+            volumes,
+        }
+    }
+    /// 先采读取水位，再等待写入者追到该点。持续写盘不会使目标水位向后漂移。
+    pub fn cut(&self, scope: &[usize], cancel: &AtomicBool) -> Result<Cut, Fault> {
+        if scope.len() > 256 {
+            return Err(Fault::new(ErrorCode::RESOURCE_LIMIT, "卷数超出协议容量"));
+        }
+        let targets: Vec<_> = scope
+            .iter()
+            .map(|&i| {
+                self.sources[i]
+                    .as_ref()
+                    .map(|s| s.journal())
+                    .transpose()
+                    .map_err(|e| code(&e))
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_millis(1500);
+        loop {
+            check_cancel(cancel)?;
+            {
+                let state = self.state.read().unwrap();
+                let (mut volumes, mut incomplete) = (Vec::new(), Vec::new());
+                let mut waiting = false;
+                let mut missing_code = None;
+                for (&i, head) in scope.iter().zip(&targets) {
+                    let slot = &state.slots[i];
+                    let head = match head {
+                        Ok(j) => j,
+                        Err(e) => {
+                            incomplete.push(self.locations[i].id);
+                            missing_code = Some(*e);
+                            continue;
+                        }
+                    };
+                    if let Some(data) = &slot.data {
+                        if let Some(j) = head {
+                            if j.id != slot.journal
+                                || slot.next < j.next
+                                || slot.next < j.first.max(j.lowest_valid)
+                            {
+                                waiting = true;
+                                break;
+                            }
+                        }
+                        volumes.push(data.clone());
+                        if !slot.complete {
+                            incomplete.push(data.id)
+                        }
+                    } else {
+                        missing_code = slot.issue.or(missing_code);
+                        incomplete.push(self.locations[i].id)
+                    }
+                }
+                if !waiting {
+                    if volumes.is_empty() && !scope.is_empty() {
+                        return Err(Fault::new(
+                            missing_code.unwrap_or(ErrorCode::INDEX_NOT_READY),
+                            "索引尚未就绪，请查询状态后重试",
+                        ));
+                    }
+                    return Ok(Cut {
+                        generation: state.generation,
+                        epoch: state.epoch,
+                        volumes,
+                        incomplete,
+                    });
+                }
+            }
+            if Instant::now() >= until {
+                return Err(Fault::new(ErrorCode::INDEX_NOT_READY, "正在追平 USN 日志"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(feature = "integration-fixture")]
+    pub fn fixture(location: Location, volume: Volume) -> Arc<Self> {
+        let slot = Slot {
+            phase: Phase::Ready,
+            issue: None,
+            data: Some(Arc::new(volume)),
+            journal: 0,
+            next: 0,
+            complete: true,
+        };
+        Arc::new(Self {
+            locations: vec![location],
+            sources: vec![None],
+            state: RwLock::new(State {
+                generation: 1,
+                epoch: 1,
+                slots: vec![slot],
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+pub(crate) fn refresh(
+    mut read: impl FnMut(u64) -> io::Result<DirectoryBlock>,
+    vol: &mut Volume,
+    mut todo: Vec<u64>,
+    blocked: &mut HashSet<u64>,
+    stop: &AtomicBool,
+) -> io::Result<HashSet<u64>> {
+    let mut visited = HashSet::new();
+    while let Some(id) = todo.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if !visited.insert(id) {
+            continue;
+        }
+        match read(id) {
+            Ok(block) => {
+                for item in &block.rows {
+                    if item.directory()
+                        && !item.reparse()
+                        && !vol.dirs.contains_key(&item.frn)
+                        && !visited.contains(&item.frn)
+                    {
+                        todo.push(item.frn)
+                    }
+                }
+                blocked.remove(&id);
+                vol.dirs.insert(id, Arc::new(block));
+            }
+            Err(e) if storage::inaccessible(&e) && id != vol.root => {
+                vol.dirs.remove(&id);
+                if e.kind() == io::ErrorKind::NotFound {
+                    blocked.remove(&id);
+                } else {
+                    blocked.insert(id);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(visited)
+}
+fn run(s: &Source, db: &Catalog, i: usize) -> io::Result<()> {
+    let mark = s.journal()?;
+    let mut cursor = mark.next;
+    db.set(i, initial(), true);
+    let dir_ids = s.mft(|| db.stop.load(Ordering::Relaxed))?;
+    let mut loading = initial();
+    loading.phase = Phase::Hydrating;
+    db.set(i, loading, false);
+    let mut vol = Volume {
+        id: s.location.id,
+        mount: s.location.mount.clone(),
+        root: s.location.root,
+        dirs: HashMap::new(),
+    };
+    let mut blocked = HashSet::new();
+    refresh(
+        |id| s.directory(id),
+        &mut vol,
+        dir_ids.into_iter().collect(),
+        &mut blocked,
+        &db.stop,
+    )?;
+    let mut links = HardLinks::build(&mut vol, |id| s.file_metadata(id).ok());
+    let mut working = Arc::new(vol);
+    let mut first = true;
+    let mut retry_at = Instant::now() + Duration::from_secs(60);
+    let mut retry_offset = 0usize;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut loading = initial();
+    loading.phase = Phase::CatchingUp;
+    db.set(i, loading, false);
+    while !db.stop.load(Ordering::Relaxed) {
+        let head = s.journal()?;
+        if head.id != mark.id || cursor < head.first.max(head.lowest_valid) || cursor > head.next {
+            return Err(io::Error::other("USN 日志世代或范围已改变"));
+        }
+        let mut delta = Delta::default();
+        if Instant::now() >= retry_at {
+            let mut ids: Vec<_> = blocked.iter().copied().collect();
+            ids.sort_unstable();
+            if !ids.is_empty() {
+                let count = ids.len().min(16);
+                for n in 0..count {
+                    delta.dirs.insert(ids[(retry_offset + n) % ids.len()]);
+                }
+                retry_offset = (retry_offset + count) % ids.len();
+            }
+            delta.retry_missing(&links);
+            retry_at = Instant::now() + Duration::from_secs(60);
+        }
+        while cursor < head.next {
+            if db.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let next = s.changes(mark.id, cursor, &mut buf, |r| delta.observe(r, &links))?;
+            if next <= cursor {
+                return Err(records::invalid());
+            }
+            cursor = next;
+        }
+        let revoke = delta.revoke;
+        let changed_state = !delta.dirs.is_empty();
+        if changed_state {
+            delta.apply(
+                Arc::make_mut(&mut working),
+                &mut links,
+                &mut blocked,
+                &db.stop,
+                s,
+            )?;
+        }
+        if first || changed_state || db.state.read().unwrap().slots[i].next != cursor {
+            db.set(
+                i,
+                Slot {
+                    phase: Phase::Ready,
+                    issue: None,
+                    data: Some(working.clone()),
+                    journal: mark.id,
+                    next: cursor,
+                    complete: blocked.is_empty() && links.complete(),
+                },
+                revoke,
+            );
+            if first {
+                eprintln!(
+                    "{} 已就绪，{} 个目录块。",
+                    String::from_utf16_lossy(&s.location.mount),
+                    working.dirs.len()
+                );
+            }
+            first = false;
+        }
+        thread::sleep(Duration::from_millis(200))
+    }
+    Ok(())
+}
+fn worker(db: &Catalog, i: usize, s: &Source) {
+    storage::background_priority();
+    while !db.stop.load(Ordering::Relaxed) {
+        if let Err(e) = run(s, db, i) {
+            if db.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut slot = initial();
+            let permanent = matches!(
+                code(&e),
+                ErrorCode::NO_JOURNAL | ErrorCode::UNSUPPORTED_RECORD
+            );
+            slot.phase = if permanent {
+                Phase::Offline
+            } else {
+                Phase::Rebuilding
+            };
+            slot.issue = Some(code(&e));
+            db.set(i, slot, true);
+            eprintln!("{}：{e}", String::from_utf16_lossy(&s.location.mount));
+            if permanent {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+}

@@ -3,3 +3,9 @@ name = "rs-index-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+rs-protocol.workspace = true
+rayon = "1"
+regex = "1"
+unicode-casefold = "0.2"

@@ -1,6 +1,43 @@
 # RsIndex v1 后端实施方案
 
-GUI 可以从本次交付开始联调。`rs-protocol` 已提供可编译的协议类型、双向帧编解码和请求校验。内存示例完成握手、搜索、跳到第 40,000 行、拉取两行和释放快照。MFT 扫描、持续 USN 消费、生产搜索引擎、磁盘缓存和 SCM 服务属于下述实施里程碑。
+当前控制台实现支持只读 NTFS 基线、USN 追平和增量、用户可见目录大小、RPN 搜索、快照分页及真实 Windows 命名管道。`rs-protocol` 保持 wire v1，新增的异步分帧器与现有同步客户端互通。SCM 注册和 `.db` 属于后续部署工作。
+
+### 第 4 阶段本地联调
+
+在 `core` 构建后，打开两个 PowerShell 窗口。只有第一个窗口需要管理员权限。首次扫描会占用目标盘读取带宽、CPU 和内存，首次连接的用户还需要核对目录可见性。索引线程请求 Windows 后台调度优先级。电脑繁忙时可推迟启动，或在服务窗口按 Ctrl+C 停止。[Windows 后台线程调度](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority)
+
+```powershell
+Set-Location core
+cargo build --release --locked -p rs-service -p rs-cli
+```
+
+管理员窗口只扫描 D 盘，全程使用内存。
+
+```powershell
+& 'core\target\release\rs-service.exe' --console --volume 'D:\'
+```
+
+普通窗口查询状态、文件和目录。`search` 在基线初建时最多等待 90 秒，超时可通过 `status` 查看进度。`--offset` 与 `--limit` 控制视口。
+
+```powershell
+Set-Location core
+.\target\release\rs-cli.exe status
+.\target\release\rs-cli.exe search Cargo.toml --limit 5
+.\target\release\rs-cli.exe search core --kind dir --sort size --desc --limit 10
+```
+
+- 显式传 `--all-fixed` 才会发现并索引全部已挂载的固定 NTFS 卷。单卷模式访问被拒绝或日志未启用时打印 Win32 原因并退出。三个卷控制操作为 QUERY、ENUM、READ，所有数据卷和元数据句柄都使用 `OPEN_EXISTING` 或按文件 ID 只读打开，共享读、写、删。服务只向本地 IPC 管道发送响应。
+- SDK 在 GUI 工作线程调用 `rs_sdk::PipeClient::connect()`，成功即完成 Hello。客户端可克隆，`hello / search / fetch_page / release / cancel / status` 的参数包含 GUI 自己的请求编号。`start_search(id, q)` 返回已入队的请求，可先 `cancel(other_id, id)`，再 `wait()` 收到原请求的终态。断线后下一次调用重新握手，旧快照需要重搜。GUI 现有 `SearchClient` 适配层可直接转发这些方法。
+- 控制台占用 `\\.\pipe\RsIndex.v1`，首个实例独占名称，拒绝远程客户端。所有者为 Administrators，交互用户仅获 `0x00120083`。SDK 在握手前验证服务端所有者。服务逐帧取得客户令牌，按登录与修改标识绑定连接，在该帧令牌下核实目录可列举性与当前条目身份。SYSTEM/SCM 生产部署另见第 4 节。
+- 文件夹大小按可见树自底向上汇总逻辑 EOF。空目录为 `Some(0)`。每个可见硬链接目录项贡献一次字节数。重解析目录只显示入口，不遍历目标。子目录不可列举、文件大小未知或求和溢出时显示 `None`，并在大小排序中置末。大小筛选与排序使用同一个聚合值。
+- 同一连接连续搜索时可复用已核对的目录。普通数据变动后，只重新核对变更的目录块和原来无法列举的目录。目录权限或路径失效后重新建立授权视图。第 3 节的百万项耗时和内存数字是验收目标，本轮联调未测量。
+- 本机的普通权限集成测试使用项目中已有的文件和单独的测试管道，验证 CLI 子进程、SDK、系统命名管道、令牌模拟、搜索和目录大小。改名、大小变化与硬链接的 USN 回放使用内存记录。管理员单卷运行用于验证当前机器的 MFT/USN 驱动链路。测试命令不会为制造 USN 事件而改动被索引文件。
+
+```powershell
+cargo test --workspace --locked
+cargo test -p rs-cli --test live_pipe --locked -- --nocapture
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
 
 ## 1. Cargo Workspace 目录架构
 
@@ -9,12 +46,12 @@ GUI 可以从本次交付开始联调。`rs-protocol` 已提供可编译的协�
 | 路径 | 职责与依赖边界 |
 | --- | --- |
 | `crates/protocol` · `rs-protocol` | 双方共享的 Rust 类型、字节格式、容量上限和错误码。依赖 `serde`、`postcard`，可以在任何平台构建。 |
-| `crates/core` · `rs-index-core` | 紧凑索引、查询计划、名字和路径匹配、排序、快照与持久化格式。使用对象槽和目录项槽表达身份。当前交付包含可执行的布局、名字池和恢复判定。 |
-| `crates/service` · `rs-service` | 唯一持有卷句柄和生产索引的进程。依赖 core 和 protocol，负责将协议翻译成内部查询，注入可见性视图。现有库定义启动决策、握手、生产管道 DACL 和按字节预算取页。M1 加入只读控制台入口，M4 加入 SCM 与管道服务器。 |
-| `crates/sdk` · `rs-sdk` | 仅依赖 protocol。分配请求编号、收发帧，供 GUI 工作线程使用。M4 在此实现连接验证、读循环、请求分发和重连。GUI 主程序使用 `asInvoker`。 |
-| `crates/cli` · `rs-cli` | 普通用户客户端，仅依赖 SDK。现有 `wire-example` 输出真实握手帧。M4 的通用搜索 CLI 与 GUI 走同一条管道。M1 的特权扫盘 CLI 放在 service 包内。 |
+| `crates/core` · `rs-index-core` | 可移植的目录块与名字池、用户可见索引视图、RPN 编译、筛选、排序、查重和高亮，复用 protocol 的数据类型。 |
+| `crates/service` · `rs-service` | 持有只读卷句柄，按卷维护内存索引代。实现 Windows 控制台、MFT/USN、令牌授权、管道服务和会话快照，依赖 core 与 protocol。 |
+| `crates/sdk` · `rs-sdk` | 普通权限客户端。复用 protocol，使用 Tokio 重叠管道连接、分发乱序响应、支持在途取消和断线重连。 |
+| `crates/cli` · `rs-cli` | 通过 SDK 执行 `search` 和 `status`，`wire-example` 保留协议握手样本。 |
 
-生产数据流为 `GUI / CLI → SDK → 本机命名管道 → service → core`。M1/M4 用微软 `windows` crate 封装 Win32。M2 的热路径用 `memchr`、`rayon` 和 `regex`，单写者的 FRN 表可用 `hashbrown::HashTable`，索引代用 `arc-swap` 发布。当前线上编码选用有稳定 v1 格式规范的 Postcard。原 `bincode` crate 已被 RustSec 标记为停止维护。[windows-rs](https://github.com/microsoft/windows-rs) · [Postcard 格式规范](https://postcard.jamesmunns.com/wire-format) · [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2025-0141)
+生产数据流为 `GUI / CLI → SDK → 本机命名管道 → service → core`。Win32 使用微软 windows-rs 的 `windows-sys` 绑定。查询按目录块使用 Rayon 与 regex，锁内只发布卷数据的 Arc 与水位。当前线上编码选用有稳定 v1 格式规范的 Postcard。原 `bincode` crate 已被 RustSec 标记为停止维护。[windows-rs](https://github.com/microsoft/windows-rs) · [Postcard 格式规范](https://postcard.jamesmunns.com/wire-format) · [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2025-0141)
 
 扩展入口分三处。service 的数据源输出卷标识、全量目录项、带游标的变更批，后续目录监听器可以接入同一写入器。core 的查询执行器可以在文件名过滤后接入正文索引。HTTP 适配器通过单独的客户端身份认证和授权接入查询接口，部署时保持 Windows 服务只监听本地管道。
 
@@ -44,9 +81,9 @@ Status                                 → Status { generation, volumes }
 | `Search`、`Op`、`Filter` | `volumes=[]` 表示当前用户可见的固定 NTFS 卷。`program=[]` 匹配全部。非空程序为后缀表达式，最多 128 条指令。文本、筛选各压入一项，`And/Or` 取两项，`Not` 取一项，最后栈内须剩一项。例如“报告或预算，且扩展名为 pdf”编码为 `报告 预算 Or Extension("pdf") And`。GUI 文本框的解析可在 SDK 完成，管道只传结构化查询。 |
 | `TextField`、`MatchMode` | 目标为基名或完整展示路径。`Contains` 是子串，`Glob` 对整个字段匹配，`*` 表示零个以上 Unicode 标量，`?` 表示一个，两者均可匹配路径分隔符。反斜杠在 glob 中按字面解释。`Regex` 按 Rust `regex` 语法查找。单模式最多 4096 个 UTF-8 字节。 |
 | `case_sensitive` | 默认 UI 选择忽略大小写。忽略时采用 Unicode simple case folding，保留原始规范化形式。此规则用于文本、扩展名和同名分组。正则的初始大小写来自查询，模式内显式标志按正则语法生效。条目的身份始终使用原始 UTF-16 名称。 |
-| `HalfOpen<T>`、`Filter` | 大小取逻辑 EOF 字节，日期取 `LastWriteTime`，使用 UTC FILETIME 的 100 ns 单位。区间 `[start,end)` 两端各可省略。用户选择自然日时，GUI 将当地两个午夜分别换算成 UTC。扩展名取基名最后一段，不含点，`.env`、`a.` 和无点名称的扩展名为空。多个扩展名用 `Or`。目录大小、无法获取的字段为 `None`。未知值参与筛选采用三值逻辑，`NOT Unknown = Unknown`，最终只收录 True。 |
+| `HalfOpen<T>`、`Filter` | 大小取逻辑 EOF 字节，日期取 `LastWriteTime`，使用 UTC FILETIME 的 100 ns 单位。区间 `[start,end)` 两端各可省略。用户选择自然日时，GUI 将当地两个午夜分别换算成 UTC。扩展名取基名最后一段，不含点，`.env`、`a.` 和无点名称的扩展名为空。多个扩展名用 `Or`。目录大小采用当前授权视图的递归总和，无法完整计算的字段为 `None`。未知值参与筛选采用三值逻辑，`NOT Unknown = Unknown`，最终只收录 True。 |
 | `Sort`、`Duplicates` | 支持索引顺序、名称、路径、扩展名、大小、修改时间，各可升降序。文本按查询大小写规则转换后按 Unicode 标量序比较，缺失值两个方向都置末。主键相同按卷 GUID、完整 FRN、父 FRN、原始名称升序打破平局。索引顺序按该代的卷和槽位。查重作用于通过权限和查询的文件，按同名、同大小或两者分组，至少两个不同 `(卷,FRN)` 才成组。目录和未知大小分别从文件分组和大小分组排除，零字节文件正常参与。 |
-| `SearchReady`、`FetchPage`、`Page` | 初次只返回快照标识、代号、准确可见命中数和覆盖不完整的卷。`total` 是已收录行数。初建尚无可用授权视图时返回 `INDEX_NOT_READY`。已有可用结果但某卷离线、正在补录或退化为轮询时列入 `incomplete_volumes`。每页申请 1–512 行，起点从零开始，越过末尾返回空页。响应接近 1 MiB 时返回能装下的前缀，客户端从 `next_offset` 继续。服务端用检查过的算术处理 `u64` 偏移，末页的 `next_offset=None`。 |
+| `SearchReady`、`FetchPage`、`Page` | 初次只返回快照标识、代号、准确可见命中数和覆盖不完整的卷。`total` 是已收录行数。初建尚无可用授权视图时返回 `INDEX_NOT_READY`。已有可用结果但某卷离线、正在补录或元数据尚不完整时列入 `incomplete_volumes`。每页申请 1–512 行，起点从零开始，越过末尾返回空页。响应接近 1 MiB 时返回能装下的前缀，客户端从 `next_offset` 继续。服务端用检查过的算术处理 `u64` 偏移，末页的 `next_offset=None`。 |
 | `FileEntry`、`Highlight` | 一行对应一条硬链接目录项。对象身份是卷 GUID 和完整 64 位 FRN，链接身份再加父 FRN 和原始基名。`full_path` 保留完整 UTF-16 码元，`name_start` 指向基名，`attributes` 包含重解析点标志。高亮区间为 `[start_u16,end_u16)`，分别相对所指的 Name 或 FullPath，避开有效代理对内部。仅标记实际满足的正向文本条件，按字段和位置归并重叠段，最多取前 64 段。零宽命中不染色。 |
 | `Status`、`VolumeStatus`、`Fault` | 只返回调用者可见的卷及其阶段、元数据完整度和诊断码。错误以稳定的 `u16` 代码分支，`message` 用于显示，`op_index` 定位错误查询，`retry_after_ms` 指示重试时机。SDK 收到未知错误码时显示通用错误。编号 1–14 的完整定义见协议源码。 |
 
@@ -66,7 +103,7 @@ cargo test --locked --workspace
 
 ### 名称、对象和目录项
 
-每卷独立分配对象槽和目录项槽。下图的三个定长结构使用编译期断言验证内存大小，磁盘格式单独逐字段编码。[core 源码](crates/core/src/lib.rs)
+下面是原设计的紧凑布局与编译期大小断言。当前控制台按目录保存不可变的 `DirectoryBlock`，内含紧凑 `Item`、完整 FRN 和 `NameArena`，对象的父目录由块决定，热路径使用 `(目录槽, 行槽)`。USN 每批只重读受影响的目录块，旧快照继续持有原 `Arc`。[内存布局](crates/core/src/lib.rs) · [运行时索引](crates/core/src/index.rs)
 
 ```text
 本卷完整 FRN ── 哈希表 ──► ObjectSlot
@@ -119,9 +156,9 @@ cargo test --locked --workspace
 3. **补全目录项、逻辑大小和日期。** MFT 枚举的记录提供 FRN、父 FRN、名称、属性。`USN_RECORD_V2` 没有文件大小，journal 的 `TimeStamp` 表示事件时间，MFT 枚举的此字段为零。按真实目录批量读取 `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`，补齐同卷所有长文件名硬链接，并取得 `EndOfFile` 和 `LastWriteTime`。跳过 `.`、`..` 和 DOS 短名称别名。多硬链接、数据变化或有歧义时用 `OpenFileById(FILE_READ_ATTRIBUTES)` 和 `FileStandardInfo/FileBasicInfo` 取对象级最新值。共享冲突、文件消失和暂不可读分别处理，空缺值安排复查。[微软的 USN 记录规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d2a2b53e-bf78-4ef3-90c7-21b918fab304) · [目录批量元数据](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info) · [NTFS 硬链接语义](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions)
 4. **消除扫描窗口。** 枚举与补录之后重新查询日志，捕获目标水位 `T=NextUsn`。在同一 `J` 下从 `B` 读取到至少 `T`，将事件作用在暂存代后发布。`FSCTL_READ_USN_JOURNAL` 使用 `UsnJournalID=J`、`ReasonMask=0xffffffff`、`ReturnOnlyOnClose=0`。输出首 8 字节是下一次读取的 **USN**，必须原样保存。只有前缀且游标未变表示目前无新记录。追平后使用可取消的等待或受控轮询。扫描时已包含的新状态通过幂等重读合并，查询获得服务的一致索引代。[微软的日志读取参数](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-read_usn_journal_data_v0) · [遍历 USN 缓冲区](https://learn.microsoft.com/en-us/windows/win32/fileio/walking-a-buffer-of-change-journal-records)
 5. **逐批归并。** 创建、删除按完整对象和具体链接处理。改名的 OLD/NEW 可能跨缓冲、交错或只收到一侧，记录新旧父目录及 FRN，重新枚举相关目录或对象链接后原子替换。`HARD_LINK_CHANGE` 用 `FindFirstFileNameW/FindNextFileNameW` 枚举该对象的链接，按名称与父目录核对当前对象身份，删除单个别名只移除那条边。数据、基本信息、CLOSE 按脏对象合并并刷新元数据。USN 原因位可以累积。目录移动或 `SECURITY_CHANGE` 对相关子树的授权缓存发出失效通知。回放是幂等的，已删重建的对象按完整 FRN 区分。只有该批必要的目录核对完成，或可重试的元数据项已随同代持久化，才推进提交游标。[枚举文件的全部硬链接](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilenamew)
-6. **识别缺口。** 恢复条件为卷身份和 Journal ID 均一致，且 `max(FirstUsn, LowestValidUsn) ≤ next_to_read ≤ NextUsn`。检查位于冷启、基线发布前和追平过程中。日志绕回、替换、删除中断或 `ERROR_JOURNAL_ENTRY_DELETED` 使该卷进入重建。v1 在 NTFS 上支持 64 位 FRN 的 V2 记录，遇到其他主版本时保留游标并报告 `UNSUPPORTED_RECORD`。明确未启用日志的卷用只读目录基线加定时重扫，标注 `Polling/NO_JOURNAL`。持续不支持的记录版本也可进入轮询并标注原因。恢复可用后从新的日志锚点重建。[USN_JOURNAL_DATA_V0](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-usn_journal_data_v0)
+6. **识别缺口。** 恢复条件为卷身份和 Journal ID 均一致，且 `max(FirstUsn, LowestValidUsn) ≤ next_to_read ≤ NextUsn`。检查位于冷启、基线发布前和追平过程中。日志绕回、替换、删除中断或 `ERROR_JOURNAL_ENTRY_DELETED` 使该卷进入重建。v1 在 NTFS 上支持 64 位 FRN 的 V2 记录，遇到其他主版本时保留游标并报告 `UNSUPPORTED_RECORD`。明确未启用日志的指定卷直接返回 `NO_JOURNAL`。无法确认连续性时撤销该卷旧视图，并在日志可用时重建。[USN_JOURNAL_DATA_V0](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-usn_journal_data_v0)
 
-**磁盘布局。** 每卷维护 A/B 两个快照文件，如 `<volume>.a.db` 与 `<volume>.b.db`。头部为固定小端字段，段落单独校验，可以顺序读取或按块恢复。
+**后续持久化布局设计。** 每卷维护 A/B 两个快照文件，如 `<volume>.a.db` 与 `<volume>.b.db`。头部为固定小端字段，段落单独校验，可以顺序读取或按块恢复。
 
 ```text
 Header    magic[8], db_version:u32, encoding_version:u32, generation:u64,
@@ -131,11 +168,11 @@ Section   kind:u32, offset:u64, byte_len:u64, item_count:u64, section_crc32:u32
 Payload   对象列、目录项、存活与有效位图、名称块目录与块、待重读的元数据项
 ```
 
-头部校验覆盖头部和段目录，计算时将校验字段置零。加载时校验版本、数量上限、文件长度、偏移加法与乘法、段不重叠、CRC、字符串编码和边界、槽引用以及目录树可达性。哈希表从对象列重建。ACL 缓存只在内存中按令牌生成。轮询卷不恢复 USN 游标，重启后重新做只读基线。
+头部校验覆盖头部和段目录，计算时将校验字段置零。加载时校验版本、数量上限、文件长度、偏移加法与乘法、段不重叠、CRC、字符串编码和边界、槽引用以及目录树可达性。哈希表从对象列重建。ACL 缓存只在内存中按令牌生成。当前控制台重启后重新构建只读基线。
 
 检查点固定一个已发布的代，将其数据和该代 `next_to_read` 一起写到受保护目录内的同卷临时普通文件。逐段写入并 `sync_all`，关闭后用 `ReplaceFileW` 替换非活动槽，首次发布用同卷改名。上一份完整槽保留。启动时挑选经校验且可续读的最高代，失败再试前一份，必要时仅重建该卷。服务私有缓存目录从索引排除，缓存自身的写入不触发新的检查点。断电、空间不足或文件占用均不能让未落盘的数据提前推进游标。[微软的文件替换接口](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
 
-**unsafe 边界。** 当前交付的所有 crate 都启用了 `forbid(unsafe_code)`。M1/M4 将 service 和 SDK 的 crate 级设置改为 `deny(unsafe_code)`，仅在审计过的 Windows 适配模块局部允许必要 FFI。core 和 protocol 保持 `forbid`。卷句柄类型隐藏原始 HANDLE 和通用 IOCTL，所有句柄由 RAII 关闭。FFI 包装层持有缓冲区和 `OVERLAPPED` 直到完成，包括取消后取回完成通知。解析器接收已初始化的 `&[u8]`，仅使用系统报告的 `bytes_returned`。逐条校验公共头、版本、V2 固定字段下限、非零 RecordLength、记录边界、文件名偏移及偶数字节长度，所有偏移使用 checked 算术和小端读取。未知版本转入上述降级流程。禁止把任意缓冲区强转为结构体引用或假设名称以 NUL 结尾。只读数据库同样先校验再访问。[微软的可变长 USN 记录说明](https://learn.microsoft.com/en-us/windows/desktop/api/winioctl/ns-winioctl-usn_record_v2)
+**unsafe 边界。** service 和 SDK 的 crate 级设置为 `deny(unsafe_code)`，只在 Windows 卷、身份与管道适配模块允许必要 FFI。core 和 protocol 保持 `forbid`。卷句柄类型隐藏原始 HANDLE 和通用 IOCTL，所有句柄由 RAII 关闭。FFI 包装层持有缓冲区和 `OVERLAPPED` 直到完成，包括取消后取回完成通知。解析器接收已初始化的 `&[u8]`，仅使用系统报告的 `bytes_returned`。逐条校验公共头、版本、V2 固定字段下限、非零 RecordLength、记录边界、文件名偏移及偶数字节长度，所有偏移使用 checked 算术和小端读取。未知版本转入上述降级流程。禁止把任意缓冲区强转为结构体引用或假设名称以 NUL 结尾。只读数据库同样先校验再访问。[微软的可变长 USN 记录说明](https://learn.microsoft.com/en-us/windows/desktop/api/winioctl/ns-winioctl-usn_record_v2)
 
 ## 4. 权限拆分与安全开发规范
 
@@ -156,7 +193,7 @@ SDK 使用 `SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION` 打开管道。在�
 **结果可见性。** SYSTEM 索引包含受保护路径。产品采用“用户能从选定挂载入口逐级枚举到该目录项”的披露规则。能凭已知路径直接打开、却不能列出祖先的条目，因此不会出现在这个用户的搜索中。
 
 1. 每个有效令牌首次搜索时，专用授权线程在模拟身份下，从可访问挂载入口打开并枚举目录，要求 `FILE_LIST_DIRECTORY`。用实际枚举到的原始名称、父目录和完整文件 ID 构建可见链接位图。遇重解析点收录入口本身，跨卷通过独立的已授权挂载入口处理。逐个别名判权。只读元数据遵循用户能枚举到的目录信息。模拟失败按拒绝处理。线程结束模拟时使用 RAII `RevertToSelf`，恢复失败即终止服务进程。在模拟作用域内不跨越 await，也不把仅在线程上生效的身份假定为 Rayon 任务身份。[微软对目录列举与遍历权限的区分](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/access-mask)
-2. 搜索只处理 `索引候选 ∩ 当前令牌可见位图`，然后查重、排序并统计总数。卷状态同样按用户可见范围生成。ACL 更新、祖先移动、挂载变更、日志缺口或令牌变化使相应授权视图与快照失效。**发布总数前**追至本次查询采到的日志水位，核对授权视图属于相应的命名空间与权限代。权限核对尚未完成时等待重建或返回 `INDEX_NOT_READY`。轮询卷缺少可靠的失效日志，计算总数前须在用户令牌下重新核实可见目录。
+2. 搜索只处理 `索引候选 ∩ 当前令牌可见位图`，然后查重、排序并统计总数。卷状态同样按用户可见范围生成。ACL 更新、祖先移动、挂载变更、日志缺口或令牌变化使相应授权视图与快照失效。**发布总数前**追至本次查询采到的日志水位，核对授权视图属于相应的命名空间与权限代。权限核对尚未完成时等待重建或返回 `INDEX_NOT_READY`。
 3. 出页前核对权限代，并在调用者令牌下按当前路径复核本页涉及的目录链及条目身份，可在单页内合并重复目录检查。撤权、替换或有歧义时，使整份快照过期，GUI 清除缓存后重新搜索。文件系统授权以检查时刻为准，已经送达的内容无法撤回。共享计算资源时，结果快照和可见性缓存均按有效令牌隔离。
 
 ### 只读卷与本地调试
@@ -175,8 +212,8 @@ dwCreationDisposition = OPEN_EXISTING
 | 环境 | 操作和允许的写入 |
 | --- | --- |
 | 日常 GUI、协议和解析器开发 | 普通权限，内存生成 FRN/USN 缓冲和目录树。读写 `Cursor<Vec<u8>>`，用重复、截断、错位和损坏记录做回放。宿主仅在明确指定的项目目录写源码和构建产物。 |
-| 真实 Win32 集成 | 使用可还原的独立 Windows VM，禁用宿主目录共享、宿主磁盘直通和网络盘转发，仅授权来宾中的测试 NTFS 卷。一次性管理员控制台运行计划入口 `rs-service console --volume <测试卷GUID> --cache off`，由 Ctrl+C 取消 I/O 并关闭句柄。缓存和 SCM 相关测试只写来宾私有目录或来宾 SCM。 |
-| 普通 GUI 对提权控制台 | 开发控制台使用独立随机管道名，DACL 只授予启动者的登录 SID 和管理端。显式开发连接用已知启动进程 PID、所有者和临时端点校验，无需生产服务注册。生产客户端只接受生产服务身份。 |
+| 真实 Win32 集成 | 当前入口为 `rs-service --console --volume D:\`，仅访问显式卷。在可还原的独立 VM 验证卷重置、ACL 撤销和断电等会改变磁盘的场景。 |
+| 普通 GUI 对提权控制台 | 联调使用协议固定管道名，SDK 验证管理员或 SYSTEM 所有者。自动测试使用独立管道并固定测试进程 PID。 |
 | 要求宿主物理磁盘绝对零写入 | 将构建、虚拟磁盘和实机测试放到独立测试机或远端可丢弃 VM。即使应用只读，宿主 Windows 也可能写分页文件、系统日志和虚拟磁盘。只读卷访问可以由代码强制，整台运行中 Windows 的物理写入由隔离环境保证。 |
 
 ### 安装与卸载
@@ -191,7 +228,7 @@ dwCreationDisposition = OPEN_EXISTING
 | --- | --- | --- |
 | **M1 · 纯只读扫盘 CLI** | 在 service 包加 `scan-ro` 控制台命令。先让同一解析器处理合成 MFT/USN 缓冲，再接入卷发现、只读句柄和 MFT 枚举。调试版默认内存源，真实扫描须指定来宾测试卷。 | 核对每个打开卷的访问位、共享位和控制码。与来宾中预制的目录清单比对 FRN、父 FRN 和名称。验证多卷、仅目录挂载、拒绝访问、无日志、未知记录版本、损坏记录、取消和句柄释放。无服务注册、卷写入及缓存写入。 |
 | **M2 · 内存索引与搜索** | 接入对象/链接表、元数据补录、Unicode 匹配、布尔查询、筛选、查重、稳定排序、版本化快照和可见性接口。GUI 使用相同协议在内存中先完成虚拟列表。 | 用中文、emoji、孤立代理项、跨目录同名、硬链接、大小未知与零、日期边界对照朴素实现。滚动期间改名、删除、并发查询、非 BMP 高亮完整。用第 3 节的 100 万项语料测内存和内核延迟，保留各类查询的报告。 |
-| **M3 · USN 与持久化** | 实现 `B → 枚举 → 追平 → 实时订阅`，接入 dirty 批处理、目录改名、ACL 失效、A/B 快照、版本校验、只读轮询降级与逐卷恢复。 | 在来宾构建期间制造变动、交错改名及硬链接增删，最终与独立目录枚举比对。重启验证游标等于日志尾、恰逢开头、已绕回、Journal ID 改变、卷替换。注入临时文件写到一半、替换失败、损坏段、旧版本、磁盘满，均可由旧槽续读或重建。 |
+| **M3 · USN 与持久化** | 实现 `B → 枚举 → 追平 → 实时订阅`，接入 dirty 批处理、目录改名、ACL 失效、A/B 快照、版本校验与逐卷恢复。 | 在来宾构建期间制造变动、交错改名及硬链接增删，最终与独立目录枚举比对。重启验证游标等于日志尾、恰逢开头、已绕回、Journal ID 改变、卷替换。注入临时文件写到一半、替换失败、损坏段、旧版本、磁盘满，均可由旧槽续读或重建。 |
 | **M4 · Service 与 IPC** | 接入 LocalSystem SCM、临时提权控制台、本机命名管道、双向身份核对、按令牌筛选、快照配额/取消、普通 SDK 与 CLI、安装和卸载。 | 两个标准账户和不同会话并行测试。受限目录的名称、路径、命中数及重复组均不泄露。测试撤销 ACL、跨连接取页、假端点拒绝、远程拒绝、短帧、断线、超时、拖放与服务重启。确认 GUI 搜索从不提示 UAC。跑 SDK 端到端 50 ms 与进程 150 MB 基准，保存数据和机器配置。卸载后核对服务、产品文件及缓存清单。 |
 
-本次已验证五个 crate 均可构建，全工作区 13 项测试通过，全目标 Clippy 检查通过。协议测试包含握手、查询、取页和错误的固定字节样本，服务取页测试覆盖长路径触发的短页与偏移上溢边界。内存示例从 100,000 个合成结果中取回第 40,000 和 40,001 号偏移的两行。真实卷、权限、服务安装和百万项性能数字均须在相应里程碑验收。
+本阶段验证命令见文首。协议黄金字节、同步与异步互通、RPN 与聚合、USN 回放、真实管道取消、跨会话拒绝、释放和重连均有自动化测试。百万项性能与持久化、SCM 的验收按对应阶段单独记录。

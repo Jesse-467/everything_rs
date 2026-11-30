@@ -1,6 +1,8 @@
 //! 本地搜索协议 v1。Postcard 按结构体字段和枚举变体的声明顺序编码。
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "async-wire")]
+pub mod async_wire;
 mod list;
 pub mod wire;
 pub use list::{List, TooManyItems};

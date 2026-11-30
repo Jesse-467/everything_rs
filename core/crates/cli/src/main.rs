@@ -1,4 +1,4 @@
-//! 离线联调入口，将握手帧以十六进制输出到标准输出。
+//! 普通权限客户端，支持实盘查询、状态检查和离线握手样本。
 #![forbid(unsafe_code)]
 
 use rs_sdk::{
@@ -6,11 +6,16 @@ use rs_sdk::{
     RequestWriter,
 };
 use std::io;
+#[cfg(windows)]
+mod live;
 
 fn main() -> io::Result<()> {
-    if std::env::args().skip(1).collect::<Vec<_>>() != ["wire-example"] {
-        eprintln!("usage: rs-cli wire-example");
-        std::process::exit(2);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args != ["wire-example"] {
+        #[cfg(windows)]
+        return live::run(&args);
+        #[cfg(not(windows))]
+        return Err(io::Error::other("实盘查询需要 Windows"));
     }
     let mut writer = RequestWriter::new(Vec::new());
     writer.send(&Request::Hello {

@@ -1,0 +1,483 @@
+use crate::{check_cancel, Hit, View};
+use rayon::prelude::*;
+use regex::{Regex, RegexBuilder};
+use rs_protocol::*;
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    sync::{atomic::AtomicBool, Arc},
+};
+use unicode_casefold::{Locale, UnicodeCaseFold, Variant};
+
+fn fold(s: &str) -> String {
+    s.case_fold_with(Variant::Simple, Locale::NonTurkic)
+        .collect()
+}
+fn extension(s: &str) -> &str {
+    s.rsplit_once('.')
+        .filter(|(base, _)| !base.is_empty())
+        .map_or("", |(_, ext)| ext)
+}
+fn inside<T: Ord>(v: &T, r: &HalfOpen<T>) -> bool {
+    r.start_inclusive.as_ref().is_none_or(|lo| v >= lo)
+        && r.end_exclusive.as_ref().is_none_or(|hi| v < hi)
+}
+
+enum Leaf {
+    Text(TextField, Regex, MatchMode),
+    Extension(String),
+    Filter(Filter),
+}
+enum Instr {
+    Test(Leaf, bool),
+    And,
+    Or,
+}
+struct Plan {
+    code: Vec<Instr>,
+    case: bool,
+    path: bool,
+    needs_name: bool,
+}
+#[derive(Clone, Copy, Default)]
+struct Value {
+    truth: Option<bool>,
+    evidence: u128,
+}
+impl Plan {
+    fn new(q: &Search, cancel: &AtomicBool) -> Result<Self, Fault> {
+        check_cancel(cancel)?;
+        q.validate()?;
+        let mut plan = Self {
+            code: Vec::new(),
+            case: q.case_sensitive,
+            path: false,
+            needs_name: q
+                .program
+                .iter()
+                .any(|op| matches!(op, Op::Text { .. } | Op::Where(Filter::Extension(_)))),
+        };
+        let mut end = q.program.len();
+        if end > 0 {
+            plan.emit(&q.program, &mut end, false, cancel)?;
+        }
+        Ok(plan)
+    }
+    /// 从后向前读后缀表达式，把否定推到叶子，保留真实命中分支的高亮证据。
+    fn emit(
+        &mut self,
+        ops: &[Op],
+        end: &mut usize,
+        neg: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), Fault> {
+        check_cancel(cancel)?;
+        *end -= 1;
+        let n = *end;
+        let leaf = match &ops[n] {
+            Op::Not => return self.emit(ops, end, !neg, cancel),
+            Op::And | Op::Or => {
+                self.emit(ops, end, neg, cancel)?;
+                self.emit(ops, end, neg, cancel)?;
+                self.code.push(if matches!(ops[n], Op::And) ^ neg {
+                    Instr::And
+                } else {
+                    Instr::Or
+                });
+                return Ok(());
+            }
+            Op::Text {
+                field,
+                mode,
+                pattern,
+            } => {
+                self.path |= *field == TextField::FullPath;
+                let source = match mode {
+                    MatchMode::Regex => pattern.clone(),
+                    MatchMode::Contains => regex::escape(pattern),
+                    MatchMode::Glob => {
+                        let mut s = String::from(r"(?s:\A");
+                        let mut rest = pattern.as_str();
+                        while let Some(i) = rest.find(['*', '?']) {
+                            if i > 0 {
+                                s.push('(');
+                                s.push_str(&regex::escape(&rest[..i]));
+                                s.push(')');
+                            }
+                            s.push_str(if rest.as_bytes()[i] == b'*' {
+                                ".*"
+                            } else {
+                                "."
+                            });
+                            rest = &rest[i + 1..];
+                        }
+                        if !rest.is_empty() {
+                            s.push('(');
+                            s.push_str(&regex::escape(rest));
+                            s.push(')');
+                        }
+                        s.push_str(r"\z)");
+                        s
+                    }
+                };
+                let re = RegexBuilder::new(&source)
+                    .case_insensitive(!self.case)
+                    .size_limit(2 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| {
+                        let mut f = Fault::new(ErrorCode::INVALID_QUERY, &e.to_string());
+                        f.op_index = Some(n as u16);
+                        f
+                    })?;
+                Leaf::Text(*field, re, *mode)
+            }
+            Op::Where(Filter::Extension(ext)) => {
+                Leaf::Extension(if self.case { ext.clone() } else { fold(ext) })
+            }
+            Op::Where(f) => Leaf::Filter(f.clone()),
+        };
+        self.code.push(Instr::Test(leaf, neg));
+        Ok(())
+    }
+    fn eval(&self, view: &View, h: Hit, name: &str, path: &str) -> Value {
+        if self.code.is_empty() {
+            return Value {
+                truth: Some(true),
+                evidence: 0,
+            };
+        }
+        let mut stack = [Value::default(); 128];
+        let mut sp = 0;
+        let item = view.item(h);
+        for (index, op) in self.code.iter().enumerate() {
+            match op {
+                Instr::Test(leaf, neg) => {
+                    let v = match leaf {
+                        Leaf::Text(field, re, _) => {
+                            Some(re.is_match(if *field == TextField::Name {
+                                name
+                            } else {
+                                path
+                            }))
+                        }
+                        Leaf::Extension(s) => Some(if self.case {
+                            extension(name) == s
+                        } else {
+                            fold(extension(name)) == *s
+                        }),
+                        Leaf::Filter(Filter::Kind(k)) => Some(item.kind() == *k),
+                        Leaf::Filter(Filter::Size(r)) => view.size(h).map(|v| inside(&v, r)),
+                        Leaf::Filter(Filter::Modified(r)) => item.modified().map(|v| inside(&v, r)),
+                        Leaf::Filter(Filter::Extension(_)) => unreachable!(),
+                    }
+                    .map(|b| b ^ neg);
+                    stack[sp] = Value {
+                        truth: v,
+                        evidence: if v == Some(true) && !neg && matches!(leaf, Leaf::Text(..)) {
+                            1u128 << index
+                        } else {
+                            0
+                        },
+                    };
+                    sp += 1;
+                }
+                Instr::And | Instr::Or => {
+                    let a = stack[sp - 2];
+                    let b = stack[sp - 1];
+                    let decisive = matches!(op, Instr::Or);
+                    let truth = if a.truth == Some(decisive) || b.truth == Some(decisive) {
+                        Some(decisive)
+                    } else if a.truth.is_some() && b.truth.is_some() {
+                        Some(!decisive)
+                    } else {
+                        None
+                    };
+                    sp -= 1;
+                    stack[sp - 1] = Value {
+                        truth,
+                        evidence: if truth == Some(true) {
+                            a.evidence | b.evidence
+                        } else {
+                            0
+                        },
+                    };
+                }
+            }
+        }
+        stack[0]
+    }
+    fn highlights(&self, mask: u128, name: &str, path: &str) -> List<Highlight, 64> {
+        let mut spans = Vec::new();
+        for (i, op) in self.code.iter().enumerate() {
+            if mask & (1u128 << i) == 0 {
+                continue;
+            }
+            if let Instr::Test(Leaf::Text(field, re, mode), _) = op {
+                let s = if *field == TextField::Name {
+                    name
+                } else {
+                    path
+                };
+                let (mut byte, mut wide) = (0, 0u32);
+                let mut add = |m: regex::Match<'_>| {
+                    let start = wide + s[byte..m.start()].encode_utf16().count() as u32;
+                    wide = start + m.as_str().encode_utf16().count() as u32;
+                    byte = m.end();
+                    spans.push(Highlight {
+                        field: *field,
+                        start_u16: start,
+                        end_u16: wide,
+                    });
+                };
+                if *mode == MatchMode::Glob {
+                    if let Some(caps) = re.captures(s) {
+                        for m in caps.iter().skip(1).flatten().take(64) {
+                            add(m)
+                        }
+                    }
+                } else {
+                    for m in re.find_iter(s).filter(|m| !m.is_empty()).take(64) {
+                        add(m)
+                    }
+                }
+            }
+        }
+        spans.sort_by_key(|h| (h.field == TextField::FullPath, h.start_u16, h.end_u16));
+        let mut merged: Vec<Highlight> = Vec::new();
+        for h in spans {
+            if let Some(last) = merged.last_mut() {
+                if last.field == h.field && h.start_u16 <= last.end_u16 {
+                    last.end_u16 = last.end_u16.max(h.end_u16);
+                    continue;
+                }
+            }
+            if merged.len() == 64 {
+                break;
+            }
+            merged.push(h);
+        }
+        merged.try_into().expect("高亮已限长")
+    }
+}
+
+pub struct QueryResult {
+    pub view: Arc<View>,
+    pub hits: Vec<Hit>,
+    plan: Plan,
+}
+impl QueryResult {
+    pub fn row(&self, i: u64) -> Result<FileEntry, Fault> {
+        let h = *usize::try_from(i)
+            .ok()
+            .and_then(|i| self.hits.get(i))
+            .ok_or_else(|| Fault::new(ErrorCode::INVALID_PAGE, "行偏移无效"))?;
+        let dir = &self.view.dirs[h.dir as usize];
+        let item = self.view.item(h);
+        let wide = self.view.path(h);
+        let path = String::from_utf16_lossy(&wide);
+        let name16 = dir.block.name(h.row as usize);
+        let name = String::from_utf16_lossy(&name16);
+        let mask = self.plan.eval(&self.view, h, &name, &path).evidence;
+        Ok(FileEntry {
+            id: FileId {
+                volume: self.view.volumes[dir.volume].id,
+                frn: item.frn,
+            },
+            parent_frn: dir.frn,
+            kind: item.kind(),
+            attributes: item.attributes,
+            name_start: (wide.len() - name16.len()) as u32,
+            full_path: wide
+                .try_into()
+                .map_err(|_| Fault::new(ErrorCode::RESOURCE_LIMIT, "路径超长"))?,
+            size_bytes: self.view.size(h),
+            modified_utc: item.modified(),
+            highlights: self.plan.highlights(mask, &name, &path),
+        })
+    }
+}
+
+fn direction(o: Ordering, dir: Direction) -> Ordering {
+    if dir == Direction::Desc {
+        o.reverse()
+    } else {
+        o
+    }
+}
+fn optional<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => direction(a.cmp(&b), dir),
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        _ => Ordering::Greater,
+    }
+}
+
+pub fn search(view: Arc<View>, q: &Search, cancel: &AtomicBool) -> Result<QueryResult, Fault> {
+    let plan = Plan::new(q, cancel)?;
+    let parts: Result<Vec<Vec<Hit>>, Fault> = view
+        .dirs
+        .par_iter()
+        .enumerate()
+        .map(|(di, d)| {
+            let mut found = Vec::new();
+            check_cancel(cancel)?;
+            if !q.volumes.is_empty() && !q.volumes.contains(&view.volumes[d.volume].id) {
+                return Ok(found);
+            }
+            let prefix = if plan.path {
+                let mut p = String::from_utf16_lossy(&view.parent_path(di));
+                if !p.ends_with('\\') {
+                    p.push('\\')
+                }
+                p
+            } else {
+                String::new()
+            };
+            let mut path = prefix.clone();
+            for (i, shown) in d.visible.iter().enumerate() {
+                if i % 256 == 0 {
+                    check_cancel(cancel)?
+                }
+                if !*shown {
+                    continue;
+                }
+                let h = Hit {
+                    dir: di as u32,
+                    row: i as u32,
+                };
+                let name = if plan.needs_name {
+                    d.block.text(i)
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
+                if plan.path {
+                    path.truncate(prefix.len());
+                    path.push_str(&name);
+                }
+                if plan.eval(&view, h, &name, &path).truth == Some(true) {
+                    found.push(h)
+                }
+            }
+            Ok(found)
+        })
+        .collect();
+    let mut hits: Vec<_> = parts?.into_iter().flatten().collect();
+    if q.duplicates != Duplicates::Off {
+        let key = |h: Hit| {
+            let it = view.item(h);
+            if it.directory() {
+                return None;
+            }
+            let name = if q.duplicates != Duplicates::SameSize {
+                let name = view.dirs[h.dir as usize].block.text(h.row as usize);
+                Some(if q.case_sensitive {
+                    name.into_owned()
+                } else {
+                    fold(&name)
+                })
+            } else {
+                None
+            };
+            let size = if q.duplicates != Duplicates::SameName {
+                Some(it.file_size()?)
+            } else {
+                None
+            };
+            Some((name, size))
+        };
+        let mut groups = HashMap::new();
+        for &h in &hits {
+            check_cancel(cancel)?;
+            if let Some(k) = key(h) {
+                let id = (view.dirs[h.dir as usize].volume, view.item(h).frn);
+                let (first, dup) = groups.entry(k).or_insert((id, false));
+                *dup |= *first != id;
+            }
+        }
+        hits.retain(|&h| key(h).is_some_and(|k| groups[&k].1));
+    }
+    if q.sort.field == SortField::IndexOrder {
+        if q.sort.direction == Direction::Desc {
+            hits.reverse()
+        }
+    } else {
+        let cmp_text = |a: &str, b: &str| {
+            if q.case_sensitive {
+                a.cmp(b)
+            } else {
+                a.case_fold_with(Variant::Simple, Locale::NonTurkic)
+                    .cmp(b.case_fold_with(Variant::Simple, Locale::NonTurkic))
+            }
+        };
+        let names = |a: Hit, b: Hit| {
+            if q.sort.field == SortField::FullPath && a.dir != b.dir {
+                return cmp_text(
+                    &String::from_utf16_lossy(&view.path(a)),
+                    &String::from_utf16_lossy(&view.path(b)),
+                );
+            }
+            let left = view.dirs[a.dir as usize].block.text(a.row as usize);
+            let right = view.dirs[b.dir as usize].block.text(b.row as usize);
+            if q.sort.field == SortField::Extension {
+                cmp_text(extension(&left), extension(&right))
+            } else {
+                cmp_text(&left, &right)
+            }
+        };
+        let cmp = |a: &Hit, b: &Hit| {
+            let (ia, ib) = (view.item(*a), view.item(*b));
+            let main = match q.sort.field {
+                SortField::Size => optional(view.size(*a), view.size(*b), q.sort.direction),
+                SortField::Modified => optional(ia.modified(), ib.modified(), q.sort.direction),
+                _ => direction(names(*a, *b), q.sort.direction),
+            };
+            main.then_with(|| {
+                let da = &view.dirs[a.dir as usize];
+                let db = &view.dirs[b.dir as usize];
+                (view.volumes[da.volume].id, ia.frn, da.frn)
+                    .cmp(&(view.volumes[db.volume].id, ib.frn, db.frn))
+                    .then_with(|| {
+                        da.block
+                            .name(a.row as usize)
+                            .cmp(&db.block.name(b.row as usize))
+                    })
+            })
+        };
+        // 分块排序与归并均可取消，比较过程中始终保持一致的排序关系。
+        const CHUNK: usize = 1024;
+        hits.par_chunks_mut(CHUNK).try_for_each(|chunk| {
+            check_cancel(cancel)?;
+            chunk.sort_unstable_by(cmp);
+            Ok::<_, Fault>(())
+        })?;
+        let mut width = CHUNK;
+        let mut scratch = Vec::with_capacity(hits.len());
+        while width < hits.len() {
+            scratch.clear();
+            for pair in hits.chunks(width.saturating_mul(2)) {
+                let (a, b) = pair.split_at(width.min(pair.len()));
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    if (i + j) % 256 == 0 {
+                        check_cancel(cancel)?
+                    }
+                    if cmp(&a[i], &b[j]) != Ordering::Greater {
+                        scratch.push(a[i]);
+                        i += 1
+                    } else {
+                        scratch.push(b[j]);
+                        j += 1
+                    }
+                }
+                scratch.extend_from_slice(&a[i..]);
+                scratch.extend_from_slice(&b[j..]);
+            }
+            std::mem::swap(&mut hits, &mut scratch);
+            width = width.saturating_mul(2);
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(QueryResult { view, hits, plan })
+}

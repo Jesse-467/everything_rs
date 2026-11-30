@@ -6,3 +6,7 @@ publish.workspace = true
 
 [dependencies]
 rs-sdk.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+rs-service = { path = "../service", features = ["integration-fixture"] }
+tokio.workspace = true

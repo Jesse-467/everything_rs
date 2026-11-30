@@ -20,7 +20,7 @@ fn no_journal_and_changed_journal_take_distinct_read_only_paths() {
         lowest_valid: 10,
         next: 40,
     };
-    assert_eq!(startup(v, None, Some(c)), Startup::PollDirectories);
+    assert_eq!(startup(v, None, Some(c)), Startup::JournalUnavailable);
     assert_eq!(startup(v, Some(j), None), Startup::EnumerateMft);
     assert_eq!(
         startup(v, Some(j), Some(c)),

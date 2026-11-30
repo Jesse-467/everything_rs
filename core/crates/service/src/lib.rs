@@ -1,5 +1,29 @@
 //! 服务启动策略，供后续 SCM 入口与调试控制台共用。
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+mod catalog;
+#[cfg(windows)]
+mod delta;
+#[cfg(windows)]
+mod hardlinks;
+#[cfg(windows)]
+mod records;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod security;
+#[cfg(windows)]
+mod server;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod storage;
+#[cfg(windows)]
+pub use server::console;
+
+#[cfg(all(windows, feature = "integration-fixture"))]
+mod fixture;
+#[cfg(all(windows, feature = "integration-fixture"))]
+pub use fixture::serve_test_directory;
 
 mod page;
 pub use page::fetch_page;
@@ -35,7 +59,7 @@ pub fn negotiate(min: u16, max: u16) -> Result<Welcome, Fault> {
 pub enum Startup {
     EnumerateMft,
     Replay { next_usn: i64 },
-    PollDirectories,
+    JournalUnavailable,
 }
 
 /// 日志参数为空表示 Windows 已明确报告日志未启用。
@@ -46,7 +70,7 @@ pub fn startup(
     db: Option<Checkpoint>,
 ) -> Startup {
     let Some(journal) = journal else {
-        return Startup::PollDirectories;
+        return Startup::JournalUnavailable;
     };
     match db {
         Some(c) if c.can_resume(volume, journal) => Startup::Replay {
