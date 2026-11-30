@@ -8,79 +8,26 @@ use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use egui::text::LayoutJob;
-use egui::{
-    Align, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextFormat, ViewportCommand,
-};
+use egui::{Align, Color32, FontId, Key, Layout, RichText, Sense, ViewportCommand};
 use egui_extras::{Column, TableBuilder};
-use rs_protocol::{Direction, EntryKind, ErrorCode, FileEntry, Highlight, Sort, SortField, TextField};
+use rs_protocol::{Direction, EntryKind, ErrorCode, Sort, SortField};
 
 use crate::actions;
 use crate::client::{SearchClient, SearchController, PAGE_SIZE};
 use crate::dedup::DedupWindow;
 use crate::desktop::{DesktopEvent, DesktopIntegration};
+use crate::format::{
+    build_dir_layout_job, build_name_layout_job, draw_entry_icon, entry_dir_string,
+    entry_full_path_string, entry_name_string, format_filetime, format_size, format_thousands,
+};
 use crate::preview::PreviewPanel;
 use crate::query::{BuiltinFilter, QueryState};
+use crate::rename_dialog::{self, BatchRenameDialog};
 use crate::service_launcher::{self, ElevateAction, ServiceScope};
 use crate::storage::{Bookmark, PersistedState};
 
 const DEBOUNCE_MS: u64 = 90;
 const ROW_HEIGHT: f32 = 20.0;
-const WINDOWS_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
-
-struct BatchRenameDialog {
-    /// `(原完整路径, 原文件名)`
-    targets: Vec<(String, String)>,
-    find: String,
-    replace: String,
-    prefix: String,
-    suffix: String,
-    add_index: bool,
-    single_name: String,
-    just_opened: bool,
-}
-
-impl BatchRenameDialog {
-    fn preview_name(&self, original_name: &str, idx: usize) -> String {
-        let replaced = if self.find.is_empty() {
-            original_name.to_owned()
-        } else {
-            original_name.replace(&self.find, &self.replace)
-        };
-        let (stem, ext_with_dot) = match replaced.rfind('.') {
-            Some(pos) if pos > 0 => (&replaced[..pos], &replaced[pos..]),
-            _ => (replaced.as_str(), ""),
-        };
-        let index_part = if self.add_index {
-            format!("_{:03}", idx + 1)
-        } else {
-            String::new()
-        };
-        format!(
-            "{}{}{}{}{}",
-            self.prefix, stem, self.suffix, index_part, ext_with_dot
-        )
-    }
-
-    fn build_plans(&self) -> Vec<(String, String)> {
-        if self.targets.len() == 1 {
-            return vec![(self.targets[0].0.clone(), self.single_name.trim().to_owned())];
-        }
-        self.targets
-            .iter()
-            .enumerate()
-            .map(|(i, (full, name))| (full.clone(), self.preview_name(name, i)))
-            .collect()
-    }
-}
-
-struct InlinePathSelect {
-    row_idx: u64,
-    original: String,
-    buffer: String,
-    just_opened: bool,
-}
 
 pub struct RsSearchApp {
     controller: SearchController,
@@ -572,7 +519,7 @@ impl RsSearchApp {
                     let edit = egui::TextEdit::singleline(&mut self.query.input)
                         .id(search_id)
                         .desired_width((ui.available_width() - 590.0).max(90.0))
-                        .hint_text("输入关键词即时搜索（支持 空格=AND、!取反、ext:pdf、*通配符）");
+                        .hint_text(r"即时搜索（空格=AND、!取反、ext:pdf、path:目录/子段、a\b按路径）");
                     let resp = ui.add(edit);
 
                     if self.focus_search_next_frame {
@@ -829,7 +776,7 @@ impl RsSearchApp {
                     let ro = actions::is_readonly_mode();
                     let (badge_text, badge_color, badge_tip) = if ro {
                         (
-                            "只读保护",
+                            "只读保护 (点击解锁)",
                             Color32::from_rgb(0x2E, 0x7D, 0x32),
                             "当前默认只读（删除/重命名/粘贴已锁定）；点击切换为可修改模式",
                         )
@@ -1474,21 +1421,7 @@ impl RsSearchApp {
             }
         }
         if let Some(targets) = pending_open_rename {
-            let single_name = if targets.len() == 1 {
-                targets[0].1.clone()
-            } else {
-                String::new()
-            };
-            self.batch_rename_dialog = Some(BatchRenameDialog {
-                targets,
-                find: String::new(),
-                replace: String::new(),
-                prefix: String::new(),
-                suffix: String::new(),
-                add_index: false,
-                single_name,
-                just_opened: true,
-            });
+            self.batch_rename_dialog = Some(BatchRenameDialog::open_for(targets));
         }
         if let Some(paths) = pending_trash {
             match actions::move_to_recycle_bin(&paths) {
@@ -1502,125 +1435,11 @@ impl RsSearchApp {
     }
 
     fn render_batch_rename_dialog(&mut self, ctx: &egui::Context) {
-        let mut close_dialog = false;
-        let mut execute_plans: Option<Vec<(String, String)>> = None;
-
-        if let Some(dlg) = &mut self.batch_rename_dialog {
-            let title = if dlg.targets.len() == 1 {
-                "重命名".to_owned()
-            } else {
-                format!("批量重命名 ({} 项)", dlg.targets.len())
-            };
-
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .default_width(480.0)
-                .show(ctx, |ui| {
-                    if dlg.targets.len() == 1 {
-                        ui.label(RichText::new(format!("原路径：{}", dlg.targets[0].0)).weak());
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("新名称：");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut dlg.single_name)
-                                    .desired_width(360.0),
-                            );
-                            if dlg.just_opened {
-                                resp.request_focus();
-                                dlg.just_opened = false;
-                            }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                execute_plans = Some(dlg.build_plans());
-                                close_dialog = true;
-                            }
-                        });
-                    } else {
-                        dlg.just_opened = false;
-                        egui::Grid::new("batch_rename_grid")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("查找文本：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dlg.find).desired_width(340.0),
-                                );
-                                ui.end_row();
-
-                                ui.label("替换为：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dlg.replace)
-                                        .desired_width(340.0),
-                                );
-                                ui.end_row();
-
-                                ui.label("添加前缀：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dlg.prefix)
-                                        .desired_width(340.0),
-                                );
-                                ui.end_row();
-
-                                ui.label("添加后缀：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dlg.suffix)
-                                        .desired_width(340.0),
-                                );
-                                ui.end_row();
-
-                                ui.label("序号：");
-                                ui.checkbox(&mut dlg.add_index, "追加递增序号 (_001, _002...)");
-                                ui.end_row();
-                            });
-
-                        ui.separator();
-                        ui.label(RichText::new("重命名预览（最多显示前 8 项）：").strong());
-                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                            for (i, (_, orig_name)) in dlg.targets.iter().take(8).enumerate() {
-                                let next_name = dlg.preview_name(orig_name, i);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(orig_name).weak());
-                                    ui.label("→");
-                                    ui.label(RichText::new(next_name).strong());
-                                });
-                            }
-                            if dlg.targets.len() > 8 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "... 其余 {} 项省略",
-                                        dlg.targets.len() - 8
-                                    ))
-                                    .weak(),
-                                );
-                            }
-                        });
-                    }
-
-                    if actions::is_readonly_mode() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(
-                                "提示：当前处于 SAFE_READONLY_MODE 只读保护，点击确认不会修改真实磁盘文件。",
-                            )
-                            .color(Color32::from_rgb(0x2E, 0x7D, 0x32)),
-                        );
-                    }
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("取消").clicked() {
-                                close_dialog = true;
-                            }
-                            if ui.button("确认重命名").clicked() {
-                                execute_plans = Some(dlg.build_plans());
-                                close_dialog = true;
-                            }
-                        });
-                    });
-                });
-        }
+        let (close_dialog, execute_plans) = if let Some(dlg) = &mut self.batch_rename_dialog {
+            rename_dialog::render(ctx, dlg)
+        } else {
+            return;
+        };
 
         if close_dialog {
             self.batch_rename_dialog = None;
@@ -1795,287 +1614,3 @@ fn show_row_context_menu(
     }
 }
 
-/// 纯矢量绘制高清 14x14 文件/文件夹图标（零外部图片依赖，清晰区分文件夹与文件）。
-fn draw_entry_icon(ui: &mut egui::Ui, entry: &FileEntry) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 14.0), Sense::hover());
-    let painter = ui.painter();
-
-    if entry.kind == EntryKind::Directory {
-        // 经典琥珀黄文件夹图标（顶部折耳 + 主体矩形）
-        let tab = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, rect.top() + 2.0),
-            Pos2::new(rect.left() + 7.0, rect.top() + 5.0),
-        );
-        let body = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, rect.top() + 4.0),
-            Pos2::new(rect.right() - 1.0, rect.bottom() - 1.5),
-        );
-        let fill = Color32::from_rgb(0xF6, 0xC3, 0x43);
-        let border = Color32::from_rgb(0xC8, 0x8A, 0x04);
-        painter.rect_filled(tab, CornerRadius::same(1), border);
-        painter.rect_filled(body, CornerRadius::same(1), fill);
-        painter.rect_stroke(
-            body,
-            CornerRadius::same(1),
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-    } else {
-        // 清爽文档纸张图标 + 底部色条按扩展名区分类型
-        let page = Rect::from_min_max(
-            Pos2::new(rect.left() + 2.5, rect.top() + 1.0),
-            Pos2::new(rect.right() - 2.5, rect.bottom() - 1.0),
-        );
-        let fill = if ui.visuals().dark_mode {
-            Color32::from_rgb(0x3B, 0x42, 0x52)
-        } else {
-            Color32::from_rgb(0xFA, 0xFA, 0xFC)
-        };
-        let border = Color32::from_rgb(0x88, 0x94, 0xA6);
-        painter.rect_filled(page, CornerRadius::same(1), fill);
-        painter.rect_stroke(
-            page,
-            CornerRadius::same(1),
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-
-        let accent = file_accent_color(entry);
-        let strip = Rect::from_min_max(
-            Pos2::new(page.left() + 2.0, page.bottom() - 4.0),
-            Pos2::new(page.right() - 2.0, page.bottom() - 2.0),
-        );
-        painter.rect_filled(strip, CornerRadius::same(0), accent);
-    }
-}
-
-fn file_accent_color(entry: &FileEntry) -> Color32 {
-    let name = entry_name_string(entry);
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => {
-            Color32::from_rgb(0x2E, 0x9E, 0x5B)
-        }
-        "mp4" | "mkv" | "mov" | "avi" | "webm" => Color32::from_rgb(0x8E, 0x44, 0xAD),
-        "zip" | "7z" | "rar" | "tar" | "gz" => Color32::from_rgb(0xE6, 0x7E, 0x22),
-        "rs" | "toml" | "json" | "md" => Color32::from_rgb(0x29, 0x80, 0xB9),
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => {
-            Color32::from_rgb(0xC0, 0x39, 0x2B)
-        }
-        _ => Color32::from_rgb(0x7F, 0x8C, 0x8D),
-    }
-}
-
-fn sort_header_button(ui: &mut egui::Ui, label: &str, field: SortField, current: Sort) -> bool {
-    let text = if current.field == field {
-        match current.direction {
-            Direction::Asc => format!("{label} ▲"),
-            Direction::Desc => format!("{label} ▼"),
-        }
-    } else {
-        label.to_owned()
-    };
-    ui.add(egui::Button::new(RichText::new(text).strong()).frame(false))
-        .clicked()
-}
-
-fn entry_full_path_string(entry: &FileEntry) -> String {
-    String::from_utf16_lossy(&entry.full_path)
-}
-
-fn entry_name_string(entry: &FileEntry) -> String {
-    let name_start = (entry.name_start as usize).min(entry.full_path.len());
-    String::from_utf16_lossy(&entry.full_path[name_start..])
-}
-
-fn entry_dir_string(entry: &FileEntry) -> String {
-    let name_start = (entry.name_start as usize).min(entry.full_path.len());
-    let dir_end = if name_start > 3 && entry.full_path.get(name_start - 1) == Some(&(b'\\' as u16)) {
-        name_start - 1
-    } else {
-        name_start
-    };
-    String::from_utf16_lossy(&entry.full_path[..dir_end])
-}
-
-/// 基于 rs_protocol::Highlight（UTF-16 半开区间）渲染带加粗高亮的文件名。
-fn build_name_layout_job(
-    entry: &FileEntry,
-    normal_color: Color32,
-    hl_color: Color32,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let normal_fmt = if entry.kind == EntryKind::Directory {
-        TextFormat::simple(
-            FontId::new(13.0, egui::FontFamily::Name("bold".into())),
-            normal_color,
-        )
-    } else {
-        TextFormat::simple(FontId::proportional(13.0), normal_color)
-    };
-    let bold_fmt = TextFormat {
-        font_id: FontId::new(13.0, egui::FontFamily::Name("bold".into())),
-        color: hl_color,
-        background: Color32::from_rgba_unmultiplied(
-            hl_color.r(),
-            hl_color.g(),
-            hl_color.b(),
-            28,
-        ),
-        ..Default::default()
-    };
-
-    let name_start = (entry.name_start as usize).min(entry.full_path.len());
-    let name_u16 = &entry.full_path[name_start..];
-    let spans = collect_merged_spans(&entry.highlights, name_u16.len(), |h| match h.field {
-        TextField::Name => Some((h.start_u16 as usize, h.end_u16 as usize)),
-        TextField::FullPath => {
-            let s = h.start_u16 as usize;
-            let e = h.end_u16 as usize;
-            if e <= name_start {
-                None
-            } else {
-                Some((s.saturating_sub(name_start), e.saturating_sub(name_start)))
-            }
-        }
-    });
-
-    append_utf16_with_spans(&mut job, name_u16, &spans, &normal_fmt, &bold_fmt);
-    job
-}
-
-/// 基于 rs_protocol::Highlight 渲染父目录路径（全路径匹配时同步高亮）。
-fn build_dir_layout_job(
-    entry: &FileEntry,
-    normal_color: Color32,
-    hl_color: Color32,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let normal_fmt = TextFormat::simple(FontId::proportional(12.5), normal_color);
-    let bold_fmt = TextFormat {
-        font_id: FontId::new(12.5, egui::FontFamily::Name("bold".into())),
-        color: hl_color,
-        background: Color32::from_rgba_unmultiplied(
-            hl_color.r(),
-            hl_color.g(),
-            hl_color.b(),
-            24,
-        ),
-        ..Default::default()
-    };
-
-    let name_start = (entry.name_start as usize).min(entry.full_path.len());
-    // 去掉末尾分隔符（保留盘符根目录如 C:\）
-    let dir_end = if name_start > 3 && entry.full_path.get(name_start - 1) == Some(&(b'\\' as u16)) {
-        name_start - 1
-    } else {
-        name_start
-    };
-    let dir_u16 = &entry.full_path[..dir_end];
-    let spans = collect_merged_spans(&entry.highlights, dir_u16.len(), |h| match h.field {
-        TextField::FullPath => {
-            let s = h.start_u16 as usize;
-            let e = h.end_u16 as usize;
-            if s >= dir_end {
-                None
-            } else {
-                Some((s, e.min(dir_end)))
-            }
-        }
-        TextField::Name => None,
-    });
-
-    append_utf16_with_spans(&mut job, dir_u16, &spans, &normal_fmt, &bold_fmt);
-    job
-}
-
-fn collect_merged_spans(
-    highlights: &[Highlight],
-    len: usize,
-    map_fn: impl Fn(&Highlight) -> Option<(usize, usize)>,
-) -> Vec<(usize, usize)> {
-    let mut raw: Vec<(usize, usize)> = highlights
-        .iter()
-        .filter_map(map_fn)
-        .map(|(s, e)| (s.min(len), e.min(len)))
-        .filter(|(s, e)| s < e)
-        .collect();
-    raw.sort_unstable_by_key(|&(s, _)| s);
-
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
-    for (s, e) in raw {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-    merged
-}
-
-fn append_utf16_with_spans(
-    job: &mut LayoutJob,
-    u16_slice: &[u16],
-    spans: &[(usize, usize)],
-    normal_fmt: &TextFormat,
-    bold_fmt: &TextFormat,
-) {
-    let mut cursor = 0usize;
-    for &(s, e) in spans {
-        if cursor < s {
-            let text = String::from_utf16_lossy(&u16_slice[cursor..s]);
-            job.append(&text, 0.0, normal_fmt.clone());
-        }
-        let hl_text = String::from_utf16_lossy(&u16_slice[s..e]);
-        job.append(&hl_text, 0.0, bold_fmt.clone());
-        cursor = e;
-    }
-    if cursor < u16_slice.len() {
-        let tail = String::from_utf16_lossy(&u16_slice[cursor..]);
-        job.append(&tail, 0.0, normal_fmt.clone());
-    }
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_filetime(ft: i64) -> String {
-    let unix_secs = ft / 10_000_000 - WINDOWS_EPOCH_DIFF_SECS;
-    chrono::DateTime::from_timestamp(unix_secs, 0)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|| "-".to_owned())
-}
-
-fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}

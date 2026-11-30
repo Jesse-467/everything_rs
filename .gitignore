@@ -1,0 +1,4 @@
+*.patch
+/core/target/
+/ui/target/
+*.rs.bk

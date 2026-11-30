@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core -> target
+            ui -> target
+
+      - name: Check & Test core workspace
+        working-directory: core
+        run: |
+          cargo clippy --workspace --all-targets
+          cargo test --workspace
+
+      - name: Check & Build ui
+        working-directory: ui
+        run: |
+          cargo clippy
+          cargo build --release

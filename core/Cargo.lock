@@ -226,6 +226,7 @@ dependencies = [
 name = "rs-index-core"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "rayon",
  "regex",
  "rs-protocol",

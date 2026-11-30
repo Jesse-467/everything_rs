@@ -78,7 +78,7 @@ impl QueryState {
                 });
                 expr_count += 1;
             } else {
-                // 非正则模式：按空白分词，多词隐式 AND；支持 `!词` 取反、`ext:pdf`、`folder:`、`file:`
+                // 非正则模式：按空白分词，多词隐式 AND；支持 `!词` 取反、`ext:pdf`、`path:a/b`、`folder:`、`file:`，以及含 `\` 或 `/` 自动按全路径匹配
                 for raw_token in trimmed.split_whitespace() {
                     let (negated, token) = if let Some(rest) = raw_token.strip_prefix('!') {
                         (true, rest)
@@ -98,10 +98,53 @@ impl QueryState {
                             continue;
                         }
                         Op::Where(Filter::Extension(clean.to_owned()))
+                    } else if let Some(path_expr) = token
+                        .strip_prefix("path:")
+                        .or_else(|| token.strip_prefix("PATH:"))
+                    {
+                        let segments: Vec<&str> = path_expr
+                            .split(['/', '\\'])
+                            .filter(|seg| !seg.is_empty())
+                            .collect();
+                        if segments.is_empty() {
+                            continue;
+                        }
+                        if segments.len() == 1 {
+                            let seg = segments[0];
+                            let mode = if seg.contains('*') || seg.contains('?') {
+                                MatchMode::Glob
+                            } else {
+                                MatchMode::Contains
+                            };
+                            Op::Text {
+                                field: TextField::FullPath,
+                                mode,
+                                pattern: seg.to_owned(),
+                            }
+                        } else {
+                            let glob = format!("*{}*", segments.join("*"));
+                            Op::Text {
+                                field: TextField::FullPath,
+                                mode: MatchMode::Glob,
+                                pattern: glob,
+                            }
+                        }
                     } else if token.eq_ignore_ascii_case("folder:") {
                         Op::Where(Filter::Kind(EntryKind::Directory))
                     } else if token.eq_ignore_ascii_case("file:") {
                         Op::Where(Filter::Kind(EntryKind::File))
+                    } else if token.contains('\\') || token.contains('/') {
+                        let normalized = token.replace('/', "\\");
+                        let mode = if normalized.contains('*') || normalized.contains('?') {
+                            MatchMode::Glob
+                        } else {
+                            MatchMode::Contains
+                        };
+                        Op::Text {
+                            field: TextField::FullPath,
+                            mode,
+                            pattern: normalized,
+                        }
                     } else {
                         let mode = if token.contains('*') || token.contains('?') {
                             MatchMode::Glob

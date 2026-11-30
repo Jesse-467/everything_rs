@@ -1,4 +1,5 @@
 use crate::{check_cancel, Hit, View};
+use memchr::memmem::Finder;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rs_protocol::*;
@@ -23,8 +24,12 @@ fn inside<T: Ord>(v: &T, r: &HalfOpen<T>) -> bool {
         && r.end_exclusive.as_ref().is_none_or(|hi| v < hi)
 }
 
+enum TextMatcher {
+    AsciiContains(Finder<'static>),
+    Regex(Regex, MatchMode),
+}
 enum Leaf {
-    Text(TextField, Regex, MatchMode),
+    Text(TextField, TextMatcher),
     Extension(String),
     Filter(Filter),
 }
@@ -92,45 +97,54 @@ impl Plan {
                 pattern,
             } => {
                 self.path |= *field == TextField::FullPath;
-                let source = match mode {
-                    MatchMode::Regex => pattern.clone(),
-                    MatchMode::Contains => regex::escape(pattern),
-                    MatchMode::Glob => {
-                        let mut s = String::from(r"(?s:\A");
-                        let mut rest = pattern.as_str();
-                        while let Some(i) = rest.find(['*', '?']) {
-                            if i > 0 {
+                if *mode == MatchMode::Contains
+                    && self.case
+                    && pattern.is_ascii()
+                    && !pattern.is_empty()
+                {
+                    let finder = Finder::new(pattern.as_bytes()).into_owned();
+                    Leaf::Text(*field, TextMatcher::AsciiContains(finder))
+                } else {
+                    let source = match mode {
+                        MatchMode::Regex => pattern.clone(),
+                        MatchMode::Contains => regex::escape(pattern),
+                        MatchMode::Glob => {
+                            let mut s = String::from(r"(?s:\A");
+                            let mut rest = pattern.as_str();
+                            while let Some(i) = rest.find(['*', '?']) {
+                                if i > 0 {
+                                    s.push('(');
+                                    s.push_str(&regex::escape(&rest[..i]));
+                                    s.push(')');
+                                }
+                                s.push_str(if rest.as_bytes()[i] == b'*' {
+                                    ".*"
+                                } else {
+                                    "."
+                                });
+                                rest = &rest[i + 1..];
+                            }
+                            if !rest.is_empty() {
                                 s.push('(');
-                                s.push_str(&regex::escape(&rest[..i]));
+                                s.push_str(&regex::escape(rest));
                                 s.push(')');
                             }
-                            s.push_str(if rest.as_bytes()[i] == b'*' {
-                                ".*"
-                            } else {
-                                "."
-                            });
-                            rest = &rest[i + 1..];
+                            s.push_str(r"\z)");
+                            s
                         }
-                        if !rest.is_empty() {
-                            s.push('(');
-                            s.push_str(&regex::escape(rest));
-                            s.push(')');
-                        }
-                        s.push_str(r"\z)");
-                        s
-                    }
-                };
-                let re = RegexBuilder::new(&source)
-                    .case_insensitive(!self.case)
-                    .size_limit(2 << 20)
-                    .dfa_size_limit(1 << 20)
-                    .build()
-                    .map_err(|e| {
-                        let mut f = Fault::new(ErrorCode::INVALID_QUERY, &e.to_string());
-                        f.op_index = Some(n as u16);
-                        f
-                    })?;
-                Leaf::Text(*field, re, *mode)
+                    };
+                    let re = RegexBuilder::new(&source)
+                        .case_insensitive(!self.case)
+                        .size_limit(2 << 20)
+                        .dfa_size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| {
+                            let mut f = Fault::new(ErrorCode::INVALID_QUERY, &e.to_string());
+                            f.op_index = Some(n as u16);
+                            f
+                        })?;
+                    Leaf::Text(*field, TextMatcher::Regex(re, *mode))
+                }
             }
             Op::Where(Filter::Extension(ext)) => {
                 Leaf::Extension(if self.case { ext.clone() } else { fold(ext) })
@@ -154,12 +168,18 @@ impl Plan {
             match op {
                 Instr::Test(leaf, neg) => {
                     let v = match leaf {
-                        Leaf::Text(field, re, _) => {
-                            Some(re.is_match(if *field == TextField::Name {
+                        Leaf::Text(field, matcher) => {
+                            let target = if *field == TextField::Name {
                                 name
                             } else {
                                 path
-                            }))
+                            };
+                            Some(match matcher {
+                                TextMatcher::AsciiContains(finder) => {
+                                    finder.find(target.as_bytes()).is_some()
+                                }
+                                TextMatcher::Regex(re, _) => re.is_match(target),
+                            })
                         }
                         Leaf::Extension(s) => Some(if self.case {
                             extension(name) == s
@@ -213,32 +233,42 @@ impl Plan {
             if mask & (1u128 << i) == 0 {
                 continue;
             }
-            if let Instr::Test(Leaf::Text(field, re, mode), _) = op {
+            if let Instr::Test(Leaf::Text(field, matcher), _) = op {
                 let s = if *field == TextField::Name {
                     name
                 } else {
                     path
                 };
                 let (mut byte, mut wide) = (0, 0u32);
-                let mut add = |m: regex::Match<'_>| {
-                    let start = wide + s[byte..m.start()].encode_utf16().count() as u32;
-                    wide = start + m.as_str().encode_utf16().count() as u32;
-                    byte = m.end();
+                let mut add_span = |m_start: usize, m_end: usize| {
+                    let start = wide + s[byte..m_start].encode_utf16().count() as u32;
+                    wide = start + s[m_start..m_end].encode_utf16().count() as u32;
+                    byte = m_end;
                     spans.push(Highlight {
                         field: *field,
                         start_u16: start,
                         end_u16: wide,
                     });
                 };
-                if *mode == MatchMode::Glob {
-                    if let Some(caps) = re.captures(s) {
-                        for m in caps.iter().skip(1).flatten().take(64) {
-                            add(m)
+                match matcher {
+                    TextMatcher::AsciiContains(finder) => {
+                        let needle_len = finder.needle().len();
+                        for pos in finder.find_iter(s.as_bytes()).take(64) {
+                            add_span(pos, pos + needle_len);
                         }
                     }
-                } else {
-                    for m in re.find_iter(s).filter(|m| !m.is_empty()).take(64) {
-                        add(m)
+                    TextMatcher::Regex(re, mode) => {
+                        if *mode == MatchMode::Glob {
+                            if let Some(caps) = re.captures(s) {
+                                for m in caps.iter().skip(1).flatten().take(64) {
+                                    add_span(m.start(), m.end());
+                                }
+                            }
+                        } else {
+                            for m in re.find_iter(s).filter(|m| !m.is_empty()).take(64) {
+                                add_span(m.start(), m.end());
+                            }
+                        }
                     }
                 }
             }

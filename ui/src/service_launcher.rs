@@ -1,16 +1,14 @@
-//! 单 `.exe` 提权启动器（安全加固版）：
-//! - 严禁扫描当前工作目录（cwd）查找外部 exe，彻底杜绝同名提权劫持；
-//! - 始终以 `std::env::current_exe()` 自身作为唯一目标，按参数分流：
-//!   1. 便携临时模式：`--service-console ... --parent-pid <GUI_PID> --db-path <ProgramData\RsSearch\index.db>`
-//!   2. 系统服务安装：`--install-service ...`（一次 UAC 后永久开机自启、免弹窗）
-//!   3. 系统服务卸载：`--uninstall-service`
+//! 单 `.exe` 原生 Win32 提权启动器（彻底摆脱 PowerShell 字符串拼接）：
+//! - 仅以 `std::env::current_exe()` 自身作为目标（绝不从 cwd/PATH 查找外部二进制）；
+//! - 直接调用 Win32 `ShellExecuteExW(lpVerb = "runas", nShow = SW_HIDE)` 触发 UAC，
+//!   使用标准 Win32 `CommandLineToArgvW` 参数转义，对任意特殊路径字符安全且无子壳开销。
 
 use std::sync::mpsc;
 use std::thread;
 
 #[derive(Clone, Debug)]
 pub enum ServiceScope {
-    /// 开发联调默认仅只读扫描单个卷（如 D:\），速度快且不影响工作盘
+    /// 仅只读扫描单个卷（如 D:\）
     SingleVolume(String),
     /// 扫描全部固定 NTFS 卷（只读）
     AllFixed,
@@ -35,7 +33,7 @@ pub enum ElevateAction {
     UninstallScm,
 }
 
-/// 在后台线程发起 UAC 提权执行自身子命令（绝不阻塞 UI 主线程），完成后唤醒重绘。
+/// 在后台线程发起原生 Win32 UAC 提权执行自身子命令（绝不阻塞 UI 主线程），完成后唤醒重绘。
 pub fn run_elevated_async(
     action: ElevateAction,
     ctx: egui::Context,
@@ -52,6 +50,38 @@ pub fn run_elevated_async(
     rx
 }
 
+#[cfg(windows)]
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 fn run_elevated_blocking(action: &ElevateAction) -> Result<String, String> {
     #[cfg(not(windows))]
     {
@@ -61,10 +91,15 @@ fn run_elevated_blocking(action: &ElevateAction) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
         // 安全红线：仅拉起自身可执行文件，绝不从 cwd 或 PATH 查找外部二进制
         let self_exe =
@@ -96,35 +131,48 @@ fn run_elevated_blocking(action: &ElevateAction) -> Result<String, String> {
             ),
         };
 
-        let escaped_exe = self_exe.to_string_lossy().replace('\'', "''");
-        let escaped_args: Vec<String> = arg_list
+        let verb_w: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+        let file_w: Vec<u16> = self_exe.as_os_str().encode_wide().chain([0]).collect();
+        let params_str = arg_list
             .iter()
-            .map(|a| format!("'{}'", a.replace('\'', "''")))
-            .collect();
-        let wait_flag = if wait_for_exit { " -Wait" } else { "" };
+            .map(|a| quote_win32_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params_w: Vec<u16> = params_str.encode_utf16().chain([0]).collect();
 
-        let ps_cmd = format!(
-            "Start-Process -FilePath '{escaped_exe}' -ArgumentList @({}) -Verb RunAs -WindowStyle Hidden{wait_flag}",
-            escaped_args.join(",")
-        );
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = verb_w.as_ptr();
+            info.lpFile = file_w.as_ptr();
+            info.lpParameters = params_w.as_ptr();
+            info.nShow = SW_HIDE;
 
-        let output = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_cmd,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("拉起 UAC 授权失败: {e}"))?;
+            if ShellExecuteExW(&mut info) == 0 {
+                let err = std::io::Error::last_os_error();
+                // 1223 = ERROR_CANCELLED（用户点击了 UAC 取消）
+                if err.raw_os_error() == Some(1223) {
+                    return Err("已取消管理员授权".to_owned());
+                }
+                return Err(format!("拉起 UAC 授权失败: {err}"));
+            }
 
-        if output.status.success() {
-            Ok(ok_msg)
-        } else {
-            Err("已取消管理员授权，或操作未能完成".to_owned())
+            if !info.hProcess.is_null() {
+                if wait_for_exit {
+                    WaitForSingleObject(info.hProcess, INFINITE);
+                    let mut exit_code = 1u32;
+                    let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
+                    CloseHandle(info.hProcess);
+                    if exit_code != 0 {
+                        return Err(format!("服务操作未能完成 (exit_code={exit_code})"));
+                    }
+                } else {
+                    CloseHandle(info.hProcess);
+                }
+            }
         }
+
+        Ok(ok_msg)
     }
 }

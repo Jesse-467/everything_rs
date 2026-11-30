@@ -1,20 +1,24 @@
-//! 索引快照持久化 (.db) 与 USN 断点续传。
-//! - 格式：4 字节魔数 `RSDB` + 4 字节小端版本号 (1) + postcard 编码载荷；
-//! - 原子写盘：先写入同目录 `.tmp` 临时文件再原子重命名，断电或崩溃不损坏已有缓存；
-//! - 仅在显式配置 `db_path` 时写盘，开发期传 `None` 保持 100% 纯内存。
+//! 索引快照持久化 (.db) 与 USN 断点续传（v2：CRC32 校验 + 原子替换）。
+//! - 格式：4B 魔数 `RSDB` + 4B 小端版本号 (2) + 4B IEEE CRC32 + postcard 载荷；
+//! - 原子写盘：先写入同目录 `.db.tmp` 并 `sync_all()`，再通过 Win32
+//!   `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子替换目标文件，
+//!   不再存在“先删后重命名”的崩溃丢档窗口；
+//! - 损坏告警：魔数/版本/CRC32 校验失败或反序列化失败时输出明确诊断日志并回退全量扫描。
 
 use rs_index_core::{DirectoryBlock, Volume};
 use rs_protocol::VolumeId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs::{self, File},
+    io::{self, Write},
     path::Path,
     sync::Arc,
 };
 
 const MAGIC: [u8; 4] = *b"RSDB";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+const HEADER_LEN: usize = 12;
 
 #[derive(Serialize, Deserialize)]
 struct DbFile {
@@ -94,21 +98,60 @@ impl PersistedVolume {
     }
 }
 
+/// 标准 IEEE 802.3 CRC32（零外部依赖，用于检测 .db 截断或静默位翻转）。
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 pub fn load_all(path: &Path) -> HashMap<VolumeId, PersistedVolume> {
-    let Ok(bytes) = fs::read(path) else {
-        return HashMap::new();
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            eprintln!("读取索引缓存 {} 失败，将回退全量扫描：{e}", path.display());
+            return HashMap::new();
+        }
     };
-    if bytes.len() < 8 || bytes[..4] != MAGIC {
+    if bytes.len() < HEADER_LEN || bytes[..4] != MAGIC {
+        eprintln!(
+            "索引缓存 {} 文件头无效，将忽略并重建索引",
+            path.display()
+        );
         return HashMap::new();
     }
     let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if ver != FORMAT_VERSION {
+        eprintln!(
+            "索引缓存 {} 版本不匹配（实际 v{ver}，期望 v{FORMAT_VERSION}），将重建索引",
+            path.display()
+        );
         return HashMap::new();
     }
-    let Ok(db) = postcard::from_bytes::<DbFile>(&bytes[8..]) else {
+    let expected_crc = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let payload = &bytes[HEADER_LEN..];
+    let actual_crc = crc32_ieee(payload);
+    if actual_crc != expected_crc {
+        eprintln!(
+            "索引缓存 {} CRC32 校验失败（0x{actual_crc:08x} != 0x{expected_crc:08x}），文件可能已损坏，将回退全量扫描",
+            path.display()
+        );
         return HashMap::new();
-    };
-    db.volumes.into_iter().map(|v| (v.id, v)).collect()
+    }
+    match postcard::from_bytes::<DbFile>(payload) {
+        Ok(db) => db.volumes.into_iter().map(|v| (v.id, v)).collect(),
+        Err(e) => {
+            eprintln!("索引缓存 {} 反序列化失败，将回退全量扫描：{e}", path.display());
+            HashMap::new()
+        }
+    }
 }
 
 pub fn save_all(path: &Path, volumes: Vec<PersistedVolume>) -> io::Result<()> {
@@ -120,17 +163,47 @@ pub fn save_all(path: &Path, volumes: Vec<PersistedVolume>) -> io::Result<()> {
     }
     let payload = postcard::to_allocvec(&DbFile { volumes })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let crc = crc32_ieee(&payload);
 
-    let mut out = Vec::with_capacity(8 + payload.len());
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&payload);
 
     let tmp = path.with_extension("db.tmp");
-    fs::write(&tmp, &out)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&out)?;
+        f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+
+    atomic_replace(&tmp, path)
+}
+
+#[cfg(windows)]
+fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain([0]).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain([0]).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(tmp, dst)
 }

@@ -6,6 +6,8 @@
 //! - 预览内查找（Ctrl+F）：当光标/鼠标在预览区域内按 Ctrl+F，仅在当前预览内容中查找并高亮命中词。
 
 use std::fs::File;
+
+use crate::format::format_thousands;
 use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc;
@@ -1105,14 +1107,3 @@ fn is_text_ext(ext: &str) -> bool {
     )
 }
 
-fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}

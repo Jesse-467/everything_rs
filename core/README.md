@@ -1,10 +1,10 @@
 # RsIndex v1 后端实施方案
 
-当前控制台实现支持只读 NTFS 基线、USN 追平和增量、用户可见目录大小、RPN 搜索、快照分页及真实 Windows 命名管道。`rs-protocol` 保持 wire v1，新增的异步分帧器与现有同步客户端互通。SCM 注册和 `.db` 属于后续部署工作。
+当前实现已支持只读 NTFS 基线、USN 追平与增量、用户可见目录大小、RPN 搜索（区分大小写 ASCII 子串使用 `memchr::memmem`）、快照分页、真实 Windows 命名管道、RSDB v2 `.db` 校验落盘（CRC32 + `sync_all` + Win32 `MoveFileExW` 原子替换）以及 Windows SCM 系统服务注册与单 `.exe` 多入口分发。`rs-protocol` 保持 wire v1，GUI 启动默认处于 `SAFE_READONLY_MODE` 只读保护状态（可在左下角一键解锁）。
 
 ### 第 4 阶段本地联调
 
-在 `core` 构建后，打开两个 PowerShell 窗口。只有第一个窗口需要管理员权限。首次扫描会占用目标盘读取带宽、CPU 和内存，首次连接的用户还需要核对目录可见性。索引线程请求 Windows 后台调度优先级。电脑繁忙时可推迟启动，或在服务窗口按 Ctrl+C 停止。[Windows 后台线程调度](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority)
+在仓库的 `core/` 目录构建后，打开两个 PowerShell 窗口。只有第一个窗口需要管理员权限。首次扫描会占用目标盘读取带宽、CPU 和内存，首次连接的用户还需要核对目录可见性。索引线程请求 Windows 后台调度优先级。电脑繁忙时可推迟启动，或在服务窗口按 Ctrl+C 停止。[Windows 后台线程调度](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority)
 
 ```powershell
 Set-Location core
@@ -14,7 +14,7 @@ cargo build --release --locked -p rs-service -p rs-cli
 管理员窗口只扫描 D 盘，全程使用内存。
 
 ```powershell
-& 'core\target\release\rs-service.exe' --console --volume 'D:\'
+& '.\target\release\rs-service.exe' --console --volume 'D:\'
 ```
 
 普通窗口查询状态、文件和目录。`search` 在基线初建时最多等待 90 秒，超时可通过 `status` 查看进度。`--offset` 与 `--limit` 控制视口。
@@ -41,7 +41,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## 1. Cargo Workspace 目录架构
 
-项目根目录为 `core`。五个 crate 共用该目录下的 `Cargo.toml` 和 `Cargo.lock`。
+后端工作区目录为 `core/`。五个 crate 共用该目录下的 `Cargo.toml` 和 `Cargo.lock`。
 
 | 路径 | 职责与依赖边界 |
 | --- | --- |
@@ -158,7 +158,7 @@ cargo test --locked --workspace
 5. **逐批归并。** 创建、删除按完整对象和具体链接处理。改名的 OLD/NEW 可能跨缓冲、交错或只收到一侧，记录新旧父目录及 FRN，重新枚举相关目录或对象链接后原子替换。`HARD_LINK_CHANGE` 用 `FindFirstFileNameW/FindNextFileNameW` 枚举该对象的链接，按名称与父目录核对当前对象身份，删除单个别名只移除那条边。数据、基本信息、CLOSE 按脏对象合并并刷新元数据。USN 原因位可以累积。目录移动或 `SECURITY_CHANGE` 对相关子树的授权缓存发出失效通知。回放是幂等的，已删重建的对象按完整 FRN 区分。只有该批必要的目录核对完成，或可重试的元数据项已随同代持久化，才推进提交游标。[枚举文件的全部硬链接](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilenamew)
 6. **识别缺口。** 恢复条件为卷身份和 Journal ID 均一致，且 `max(FirstUsn, LowestValidUsn) ≤ next_to_read ≤ NextUsn`。检查位于冷启、基线发布前和追平过程中。日志绕回、替换、删除中断或 `ERROR_JOURNAL_ENTRY_DELETED` 使该卷进入重建。v1 在 NTFS 上支持 64 位 FRN 的 V2 记录，遇到其他主版本时保留游标并报告 `UNSUPPORTED_RECORD`。明确未启用日志的指定卷直接返回 `NO_JOURNAL`。无法确认连续性时撤销该卷旧视图，并在日志可用时重建。[USN_JOURNAL_DATA_V0](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-usn_journal_data_v0)
 
-**后续持久化布局设计。** 每卷维护 A/B 两个快照文件，如 `<volume>.a.db` 与 `<volume>.b.db`。头部为固定小端字段，段落单独校验，可以顺序读取或按块恢复。
+**当前已实现的持久化与后续演进。** 当前 `rs-service` 的 `persist.rs` 已实现 RSDB v2 持久化格式（`magic = RSDB`, `version = 2`, 4 字节 IEEE CRC32 校验 + Postcard 载荷）：先写入同目录 `.tmp` 并调用 `File::sync_all()` 刷盘，再通过 Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子替换目标 `.db`，坏档或校验失败会输出明确诊断日志并回退全量扫描。以下为后续多卷独立 A/B 双槽（`<volume>.a.db` / `<volume>.b.db` + 逐段 CRC）的长期演进设计：
 
 ```text
 Header    magic[8], db_version:u32, encoding_version:u32, generation:u64,

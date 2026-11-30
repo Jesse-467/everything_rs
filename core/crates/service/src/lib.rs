@@ -8,6 +8,7 @@ mod delta;
 #[cfg(windows)]
 mod hardlinks;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod persist;
 #[cfg(windows)]
 mod records;

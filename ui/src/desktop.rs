@@ -1,4 +1,4 @@
-//! Windows 桌面集成：系统托盘驻留 + 全局热键（Alt + Space）呼出/隐藏。
+//! Windows 桌面集成：系统托盘驻留 + 全局热键（Ctrl + Shift + Space）呼出/隐藏。
 //! 关键工程细节：窗口隐藏时 winit 会休眠，事件回调内必须调用 `ctx.request_repaint()` 唤醒 UI 线程。
 
 use std::sync::mpsc;
@@ -30,7 +30,7 @@ impl DesktopIntegration {
 
         // 1. 构建系统托盘与右键菜单
         let menu = Menu::new();
-        let item_toggle = MenuItem::new("显示 / 隐藏 (Alt+Space)", true, None);
+        let item_toggle = MenuItem::new("显示 / 隐藏 (Ctrl+Shift+Space)", true, None);
         let item_quit = MenuItem::new("退出 rs-search", true, None);
         let toggle_id: MenuId = item_toggle.id().clone();
         let quit_id: MenuId = item_quit.id().clone();
@@ -41,7 +41,7 @@ impl DesktopIntegration {
         let tray_icon = match build_rgba_icon() {
             Ok(icon) => match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("rs-search — 极速本地搜索 (Alt+Space)")
+                .with_tooltip("rs-search — 极速本地搜索 (Ctrl+Shift+Space)")
                 .with_icon(icon)
                 .build()
             {
@@ -93,20 +93,23 @@ impl DesktopIntegration {
             }));
         }
 
-        // 2. 注册全局热键：默认 Alt + Space（若被占用可回退至 Ctrl + Shift + Space）
-        let mut hotkey_label = "Alt+Space".to_owned();
+        // 2. 注册全局热键：默认 Ctrl + Shift + Space（避开 Windows 系统菜单 Alt+Space），若被占用回退至 Alt + Shift + Space
+        let mut hotkey_label = "Ctrl+Shift+Space".to_owned();
         let hotkey_manager = match GlobalHotKeyManager::new() {
             Ok(mgr) => {
-                let primary = HotKey::new(Some(Modifiers::ALT), Code::Space);
-                let fallback =
+                let primary =
                     HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+                let fallback =
+                    HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
                 let registered_id = if mgr.register(primary).is_ok() {
                     Some(primary.id())
                 } else if mgr.register(fallback).is_ok() {
-                    hotkey_label = "Ctrl+Shift+Space".to_owned();
+                    hotkey_label = "Alt+Shift+Space".to_owned();
                     Some(fallback.id())
                 } else {
-                    notices.push("全局热键 Alt+Space / Ctrl+Shift+Space 均被其他程序占用".to_owned());
+                    notices.push(
+                        "全局热键 Ctrl+Shift+Space / Alt+Shift+Space 均被其他程序占用".to_owned(),
+                    );
                     None
                 };
 
