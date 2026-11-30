@@ -6,6 +6,7 @@ mod desktop;
 mod mock_client;
 mod pipe_client;
 mod query;
+mod service_launcher;
 mod storage;
 mod ui;
 
@@ -13,19 +14,44 @@ use std::sync::Arc;
 
 use client::SearchClient;
 use mock_client::MockSearchClient;
+use pipe_client::PipeSearchClient;
+use service_launcher::ServiceScope;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let use_mock = args.iter().any(|a| a == "--mock");
+    let use_all_fixed = args.iter().any(|a| a == "--all-fixed");
+    let volume_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--volume")
+        .map(|w| w[1].clone());
+
+    let service_scope = if use_all_fixed {
+        ServiceScope::AllFixed
+    } else {
+        ServiceScope::SingleVolume(volume_arg.unwrap_or_else(|| r"D:\".to_owned()))
+    };
+
+    let title = if use_mock {
+        "rs-search (Mock 压测)"
+    } else {
+        "rs-search"
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rs-search (MVP)")
+            .with_title(title)
             .with_inner_size([1080.0, 660.0])
             .with_min_inner_size([640.0, 380.0]),
         ..Default::default()
     };
 
-    // 第 1~3 阶段使用百万级内存 MockSearchClient；
-    // 第 4 阶段联调时，仅需将此处替换为 PipeSearchClient::default_pipe() 即可。
-    let client: Arc<dyn SearchClient> = Arc::new(MockSearchClient::new(1_000_000));
+    // 默认连接本机命名管道实盘服务（\\.\pipe\RsIndex.v1）；传入 --mock 可随时切回 100 万条虚拟索引压测。
+    let client: Arc<dyn SearchClient> = if use_mock {
+        Arc::new(MockSearchClient::new(1_000_000))
+    } else {
+        Arc::new(PipeSearchClient::default_pipe())
+    };
 
     eframe::run_native(
         "rs-search",
@@ -33,7 +59,12 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             configure_compact_style(&cc.egui_ctx);
-            Ok(Box::new(ui::RsSearchApp::new(cc, client)))
+            Ok(Box::new(ui::RsSearchApp::new(
+                cc,
+                client,
+                !use_mock,
+                service_scope,
+            )))
         }),
     )
 }

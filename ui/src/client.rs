@@ -1,4 +1,9 @@
 //! 对齐 rs-protocol 契约的搜索客户端抽象与后台异步分页调度器。
+//!
+//! 关键并发与分页保障：
+//! - 全局单调原子请求号（next_req_id）：避免 Cancel 与在途 Search/FetchPage 请求号碰撞；
+//! - 独立非阻塞取消线程（rs-search-cancel）：UI 主线程打字取消旧请求零阻塞；
+//! - 短页按 next_offset 自动续拉（fetch_full_page）：当长路径受 1 MiB 帧上限截断时补齐整页，杜绝漏行。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +20,7 @@ pub const PAGE_SIZE: u16 = 256;
 /// 前端内存中保留的最大页缓存数量（64 * 256 = 16,384 行，约几 MB 内存）。
 const MAX_CACHED_PAGES: usize = 64;
 
-/// 面向第 4 阶段命名管道联调解耦的核心客户端 Trait。
+/// 面向命名管道联调解耦的核心客户端 Trait。
 /// 所有方法均严格对齐 rs-protocol::Request / Response 契约。
 pub trait SearchClient: Send + Sync + 'static {
     fn backend_label(&self) -> &'static str;
@@ -56,13 +61,13 @@ pub enum WorkerEvent {
     SearchReady {
         seq: u64,
         ready: SearchReady,
-        first_page: Option<Page>,
+        first_page_rows: Vec<FileEntry>,
         elapsed_ms: u64,
     },
     PageLoaded {
         seq: u64,
         page_index: u64,
-        page: Page,
+        rows: Vec<FileEntry>,
     },
     SnapshotExpired {
         seq: u64,
@@ -74,9 +79,56 @@ pub enum WorkerEvent {
     Status(Status),
 }
 
-/// 异步搜索调度器：管理请求序列号、旧请求取消、快照分页缓存。
+fn alloc_req_id(counter: &AtomicU64) -> RequestId {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// 按 `next_offset` 持续拉取，确保即使长路径触发 1 MiB 帧上限也能凑齐本页（最多 `target_count` 行），避免漏行。
+fn fetch_full_page(
+    client: &dyn SearchClient,
+    req_counter: &AtomicU64,
+    latest_seq: &AtomicU64,
+    seq: u64,
+    snapshot: SnapshotId,
+    start_offset: u64,
+    target_count: usize,
+) -> Result<Vec<FileEntry>, Fault> {
+    let mut rows = Vec::with_capacity(target_count);
+    let mut offset = start_offset;
+
+    while rows.len() < target_count {
+        if seq < latest_seq.load(Ordering::Acquire) {
+            return Err(Fault::new(ErrorCode::CANCELLED, "page fetch superseded"));
+        }
+        let remaining = (target_count - rows.len()).min(PAGE_SIZE as usize) as u16;
+        let page = client.fetch_page(
+            alloc_req_id(req_counter),
+            FetchPage {
+                snapshot,
+                offset,
+                limit: remaining.max(1),
+            },
+        )?;
+        let fetched = page.rows.len();
+        rows.extend_from_slice(&page.rows);
+
+        match page.next_offset {
+            Some(next) if next > offset && fetched > 0 => offset = next,
+            _ => break,
+        }
+    }
+    Ok(rows)
+}
+
+/// 异步搜索调度器：管理请求序列号、非阻塞旧请求取消、快照分页缓存。
 pub struct SearchController {
     cmd_tx: mpsc::Sender<WorkerCmd>,
+    cancel_tx: mpsc::Sender<RequestId>,
     event_rx: mpsc::Receiver<WorkerEvent>,
     latest_seq: Arc<AtomicU64>,
     in_flight_req_id: Arc<AtomicU64>,
@@ -89,6 +141,7 @@ pub struct SearchController {
     pub last_elapsed_ms: u64,
     pub is_searching: bool,
     pub last_error: Option<String>,
+    pub last_error_code: Option<ErrorCode>,
     pub last_status: Option<Status>,
 
     /// 缓存：page_index -> Vec<FileEntry>
@@ -100,27 +153,38 @@ pub struct SearchController {
 impl SearchController {
     pub fn new(client: Arc<dyn SearchClient>, ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<RequestId>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let latest_seq = Arc::new(AtomicU64::new(0));
         let in_flight_req_id = Arc::new(AtomicU64::new(0));
+        // 所有请求共享同一个原子递增 ID 计数器（起始值 2，避开 SDK 内部握手用的 1）
+        let req_id_counter = Arc::new(AtomicU64::new(2));
+
+        // 独立后台取消线程：确保 UI 线程永远不因发送 Cancel 管道帧而卡顿
+        {
+            let cancel_client = Arc::clone(&client);
+            let cancel_counter = Arc::clone(&req_id_counter);
+            thread::Builder::new()
+                .name("rs-search-cancel".into())
+                .spawn(move || {
+                    while let Ok(target_id) = cancel_rx.recv() {
+                        let _ = cancel_client.cancel(alloc_req_id(&cancel_counter), target_id);
+                    }
+                })
+                .expect("failed to spawn rs-search-cancel thread");
+        }
 
         let worker_client = Arc::clone(&client);
         let worker_latest_seq = Arc::clone(&latest_seq);
         let worker_in_flight = Arc::clone(&in_flight_req_id);
+        let worker_counter = Arc::clone(&req_id_counter);
 
         thread::Builder::new()
             .name("rs-search-worker".into())
             .spawn(move || {
-                let mut next_req_id: RequestId = 1;
-                let mut alloc_id = || {
-                    let id = next_req_id;
-                    next_req_id = next_req_id.wrapping_add(1).max(1);
-                    id
-                };
-
-                // 握手 Hello
-                let _ = worker_client.hello(alloc_id());
-                if let Ok(st) = worker_client.status(alloc_id()) {
+                // 启动时静默尝试一次握手与状态查询（服务未开时不阻塞）
+                let _ = worker_client.hello(alloc_req_id(&worker_counter));
+                if let Ok(st) = worker_client.status(alloc_req_id(&worker_counter)) {
                     let _ = event_tx.send(WorkerEvent::Status(st));
                     ctx.request_repaint();
                 }
@@ -132,15 +196,14 @@ impl SearchController {
                             query,
                             prev_snapshot,
                         } => {
-                            // 若已有更新的搜索请求排队，直接跳过旧请求
                             if seq < worker_latest_seq.load(Ordering::Acquire) {
                                 continue;
                             }
                             if let Some(old) = prev_snapshot {
-                                let _ = worker_client.release(alloc_id(), old);
+                                let _ = worker_client.release(alloc_req_id(&worker_counter), old);
                             }
 
-                            let req_id = alloc_id();
+                            let req_id = alloc_req_id(&worker_counter);
                             worker_in_flight.store(req_id, Ordering::Release);
                             let started = std::time::Instant::now();
                             let res = worker_client.search(req_id, query);
@@ -148,35 +211,35 @@ impl SearchController {
 
                             if seq < worker_latest_seq.load(Ordering::Acquire) {
                                 if let Ok(ready) = res {
-                                    let _ = worker_client.release(alloc_id(), ready.snapshot);
+                                    let _ = worker_client
+                                        .release(alloc_req_id(&worker_counter), ready.snapshot);
                                 }
                                 continue;
                             }
 
                             match res {
                                 Ok(ready) => {
-                                    // 顺手预取第 0 页，保证首屏零额外往返
-                                    let first_page = if ready.total > 0 {
-                                        let limit =
-                                            (ready.total.min(PAGE_SIZE as u64) as u16).max(1);
-                                        worker_client
-                                            .fetch_page(
-                                                alloc_id(),
-                                                FetchPage {
-                                                    snapshot: ready.snapshot,
-                                                    offset: 0,
-                                                    limit,
-                                                },
-                                            )
-                                            .ok()
+                                    // 顺手按 next_offset 完整预取第 0 页，保证首屏零额外往返且不漏行
+                                    let first_page_rows = if ready.total > 0 {
+                                        let want = ready.total.min(PAGE_SIZE as u64) as usize;
+                                        fetch_full_page(
+                                            worker_client.as_ref(),
+                                            &worker_counter,
+                                            &worker_latest_seq,
+                                            seq,
+                                            ready.snapshot,
+                                            0,
+                                            want,
+                                        )
+                                        .unwrap_or_default()
                                     } else {
-                                        None
+                                        Vec::new()
                                     };
                                     let elapsed_ms = started.elapsed().as_millis() as u64;
                                     let _ = event_tx.send(WorkerEvent::SearchReady {
                                         seq,
                                         ready,
-                                        first_page,
+                                        first_page_rows,
                                         elapsed_ms,
                                     });
                                 }
@@ -196,23 +259,24 @@ impl SearchController {
                                 continue;
                             }
                             let offset = page_index.saturating_mul(PAGE_SIZE as u64);
-                            let res = worker_client.fetch_page(
-                                alloc_id(),
-                                FetchPage {
-                                    snapshot,
-                                    offset,
-                                    limit: PAGE_SIZE,
-                                },
+                            let res = fetch_full_page(
+                                worker_client.as_ref(),
+                                &worker_counter,
+                                &worker_latest_seq,
+                                seq,
+                                snapshot,
+                                offset,
+                                PAGE_SIZE as usize,
                             );
                             if seq < worker_latest_seq.load(Ordering::Acquire) {
                                 continue;
                             }
                             match res {
-                                Ok(page) => {
+                                Ok(rows) => {
                                     let _ = event_tx.send(WorkerEvent::PageLoaded {
                                         seq,
                                         page_index,
-                                        page,
+                                        rows,
                                     });
                                 }
                                 Err(fault) if fault.code == ErrorCode::SNAPSHOT_EXPIRED => {
@@ -226,10 +290,10 @@ impl SearchController {
                             ctx.request_repaint();
                         }
                         WorkerCmd::Release { snapshot } => {
-                            let _ = worker_client.release(alloc_id(), snapshot);
+                            let _ = worker_client.release(alloc_req_id(&worker_counter), snapshot);
                         }
                         WorkerCmd::Status => {
-                            if let Ok(st) = worker_client.status(alloc_id()) {
+                            if let Ok(st) = worker_client.status(alloc_req_id(&worker_counter)) {
                                 let _ = event_tx.send(WorkerEvent::Status(st));
                                 ctx.request_repaint();
                             }
@@ -241,6 +305,7 @@ impl SearchController {
 
         Self {
             cmd_tx,
+            cancel_tx,
             event_rx,
             latest_seq,
             in_flight_req_id,
@@ -252,6 +317,7 @@ impl SearchController {
             last_elapsed_ms: 0,
             is_searching: false,
             last_error: None,
+            last_error_code: None,
             last_status: None,
             pages: HashMap::new(),
             lru: VecDeque::new(),
@@ -263,7 +329,7 @@ impl SearchController {
         self.client.backend_label()
     }
 
-    /// 发起新搜索，自动取消当前正在执行的旧请求。
+    /// 发起新搜索，在后台非阻塞取消当前在途旧请求。
     pub fn submit_search(&mut self, query: Search) {
         if let Err(fault) = query.validate() {
             self.last_error = Some(format!(
@@ -277,11 +343,12 @@ impl SearchController {
         self.active_seq = new_seq;
         self.is_searching = true;
         self.last_error = None;
+        self.last_error_code = None;
 
-        // 若有在途搜索，发送 Cancel 信号
+        // 仅向独立取消线程投递目标请求号，绝不在 UI 主线程同步做管道 I/O
         let prev_in_flight = self.in_flight_req_id.load(Ordering::Acquire);
         if prev_in_flight != 0 {
-            let _ = self.client.cancel(new_seq.max(1), prev_in_flight);
+            let _ = self.cancel_tx.send(prev_in_flight);
         }
 
         let prev_snapshot = self.snapshot.take();
@@ -328,7 +395,7 @@ impl SearchController {
                 WorkerEvent::SearchReady {
                     seq,
                     ready,
-                    first_page,
+                    first_page_rows,
                     elapsed_ms,
                 } => {
                     if seq != self.active_seq {
@@ -340,24 +407,25 @@ impl SearchController {
                     self.generation = ready.generation;
                     self.last_elapsed_ms = elapsed_ms;
                     self.last_error = None;
+                    self.last_error_code = None;
                     self.pages.clear();
                     self.lru.clear();
                     self.pending_pages.clear();
 
-                    if let Some(page) = first_page {
-                        self.insert_page(0, page.rows.to_vec());
+                    if !first_page_rows.is_empty() {
+                        self.insert_page(0, first_page_rows);
                     }
                 }
                 WorkerEvent::PageLoaded {
                     seq,
                     page_index,
-                    page,
+                    rows,
                 } => {
                     if seq != self.active_seq {
                         continue;
                     }
                     self.pending_pages.remove(&page_index);
-                    self.insert_page(page_index, page.rows.to_vec());
+                    self.insert_page(page_index, rows);
                 }
                 WorkerEvent::SnapshotExpired { seq } => {
                     if seq == self.active_seq {
@@ -369,8 +437,16 @@ impl SearchController {
                 WorkerEvent::Error { seq, fault } => {
                     if seq == self.active_seq {
                         self.is_searching = false;
-                        self.last_error =
-                            Some(format!("后端错误 (code={}): {}", fault.code.0, fault.message));
+                        self.last_error_code = Some(fault.code);
+                        self.last_error = Some(match fault.code {
+                            ErrorCode::VOLUME_UNAVAILABLE => {
+                                "搜索服务未连接（请先在管理员终端启动 rs-service）".to_owned()
+                            }
+                            ErrorCode::INDEX_NOT_READY => {
+                                "索引正在初始化，请稍候按回车重试...".to_owned()
+                            }
+                            _ => format!("后端错误 (code={}): {}", fault.code.0, fault.message),
+                        });
                     }
                 }
                 WorkerEvent::Status(st) => {

@@ -5,7 +5,7 @@
 //! - 极窄底部状态栏（命中总数、勾选/选中统计、可点击关闭的激活筛选标签、安全只读状态）
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
@@ -14,12 +14,13 @@ use egui::{
     StrokeKind, TextFormat, ViewportCommand,
 };
 use egui_extras::{Column, TableBuilder};
-use rs_protocol::{Direction, EntryKind, FileEntry, Highlight, Sort, SortField, TextField};
+use rs_protocol::{Direction, EntryKind, ErrorCode, FileEntry, Highlight, Sort, SortField, TextField};
 
 use crate::actions::{self, SAFE_READONLY_MODE};
 use crate::client::{SearchClient, SearchController, PAGE_SIZE};
 use crate::desktop::{DesktopEvent, DesktopIntegration};
 use crate::query::{BuiltinFilter, QueryState};
+use crate::service_launcher::{self, ServiceScope};
 use crate::storage::{Bookmark, PersistedState};
 
 const DEBOUNCE_MS: u64 = 90;
@@ -95,12 +96,24 @@ pub struct RsSearchApp {
 
     batch_rename_dialog: Option<BatchRenameDialog>,
 
+    auto_elevate_enabled: bool,
+    service_scope: ServiceScope,
+    auto_elevate_attempted: bool,
+    elevate_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    retry_connect_until: Option<Instant>,
+    next_retry_at: Option<Instant>,
+
     toast_message: Option<(String, Instant)>,
     new_bookmark_name: String,
 }
 
 impl RsSearchApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, client: Arc<dyn SearchClient>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        client: Arc<dyn SearchClient>,
+        auto_elevate_enabled: bool,
+        service_scope: ServiceScope,
+    ) -> Self {
         let controller = SearchController::new(client, cc.egui_ctx.clone());
         let desktop = DesktopIntegration::init(cc.egui_ctx.clone());
         let persisted = PersistedState::load();
@@ -132,6 +145,12 @@ impl RsSearchApp {
             scroll_to_row: None,
             inline_path_select: None,
             batch_rename_dialog: None,
+            auto_elevate_enabled,
+            service_scope,
+            auto_elevate_attempted: false,
+            elevate_rx: None,
+            retry_connect_until: None,
+            next_retry_at: None,
             toast_message: None,
             new_bookmark_name: String::new(),
         };
@@ -147,6 +166,83 @@ impl RsSearchApp {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some((msg.into(), Instant::now()));
+    }
+
+    fn request_elevated_service(&mut self, ctx: &egui::Context) {
+        if self.elevate_rx.is_some() {
+            return;
+        }
+        self.auto_elevate_attempted = true;
+        self.set_toast("正在请求管理员授权启动只读索引服务...");
+        self.elevate_rx = Some(service_launcher::launch_elevated_async(
+            self.service_scope.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_service_lifecycle(&mut self, ctx: &egui::Context) {
+        // 1. 接收后台 UAC 启动结果
+        if let Some(rx) = &self.elevate_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.elevate_rx = None;
+                match res {
+                    Ok(msg) => {
+                        self.set_toast(msg);
+                        // 授权通过后自动轮询重连最多 20 秒，等待管道就绪与索引首建完成
+                        let now = Instant::now();
+                        self.retry_connect_until = Some(now + Duration::from_secs(20));
+                        self.next_retry_at = Some(now + Duration::from_millis(500));
+                    }
+                    Err(err) => {
+                        self.set_toast(err);
+                        self.retry_connect_until = None;
+                        self.next_retry_at = None;
+                    }
+                }
+            }
+        }
+
+        // 2. 首次检测到服务未连接时，自动弹一次 UAC 授权拉起服务
+        if self.auto_elevate_enabled
+            && !self.auto_elevate_attempted
+            && self.controller.last_error_code == Some(ErrorCode::VOLUME_UNAVAILABLE)
+        {
+            self.request_elevated_service(ctx);
+            return;
+        }
+
+        // 3. 若服务正在构建索引 (INDEX_NOT_READY)，自动延长重连窗口并定时重试
+        if self.controller.last_error_code == Some(ErrorCode::INDEX_NOT_READY)
+            && self.retry_connect_until.is_none()
+        {
+            let now = Instant::now();
+            self.retry_connect_until = Some(now + Duration::from_secs(30));
+            self.next_retry_at = Some(now + Duration::from_millis(500));
+        }
+
+        // 4. 若已成功拿到快照，停止自动重试
+        if self.controller.snapshot.is_some() {
+            self.retry_connect_until = None;
+            self.next_retry_at = None;
+            return;
+        }
+
+        // 5. 执行定时重连探测
+        if let (Some(until), Some(next_at)) = (self.retry_connect_until, self.next_retry_at) {
+            let now = Instant::now();
+            if now >= until {
+                self.retry_connect_until = None;
+                self.next_retry_at = None;
+            } else if now >= next_at {
+                if !self.controller.is_searching {
+                    self.trigger_search_now();
+                }
+                self.next_retry_at = Some(now + Duration::from_millis(600));
+                ctx.request_repaint_after(Duration::from_millis(600));
+            } else {
+                ctx.request_repaint_after(next_at.saturating_duration_since(now));
+            }
+        }
     }
 
     fn mark_dirty_debounced(&mut self) {
@@ -613,14 +709,26 @@ impl RsSearchApp {
                     }
 
                     // 错误或操作提示
+                    let mut trigger_elevate = false;
                     if let Some(err) = &self.controller.last_error {
                         ui.separator();
                         ui.label(RichText::new(err).color(Color32::from_rgb(0xD3, 0x2F, 0x2F)));
+                        if self.auto_elevate_enabled
+                            && self.controller.last_error_code == Some(ErrorCode::VOLUME_UNAVAILABLE)
+                            && self.elevate_rx.is_none()
+                            && ui.small_button("授权启动服务").clicked()
+                        {
+                            trigger_elevate = true;
+                        }
                     } else if let Some((msg, at)) = &self.toast_message {
                         if at.elapsed() < Duration::from_secs(4) {
                             ui.separator();
                             ui.label(RichText::new(msg).color(Color32::from_rgb(0x19, 0x76, 0xD2)));
                         }
+                    }
+
+                    if trigger_elevate {
+                        self.request_elevated_service(ctx);
                     }
 
                     // 右侧：当前激活的正则/大小写/全路径/筛选器标签（点击即可快速关闭）
@@ -1351,6 +1459,7 @@ impl eframe::App for RsSearchApp {
         if self.controller.poll_events() {
             self.trigger_search_now();
         }
+        self.poll_service_lifecycle(ctx);
 
         // 3. 防抖触发即时搜索
         if let Some(since) = self.dirty_since {

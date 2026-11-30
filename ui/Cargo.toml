@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 rs-protocol = { path = "../core/crates/protocol" }
+rs-sdk = { path = "../core/crates/sdk" }
 
 eframe = "0.31"
 egui = "0.31"

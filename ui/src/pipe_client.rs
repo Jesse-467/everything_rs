@@ -1,72 +1,170 @@
-//! 第 4 阶段联调预留：Windows 命名管道客户端（\\.\pipe\RsIndex.v1）。
+//! Windows 命名管道客户端（\\.\pipe\RsIndex.v1），经由 rs-sdk::PipeClient 与 rs-service 通信。
 //!
-//! 联调接入方式：
-//! 1. 使用 `std::fs::OpenOptions::new().read(true).write(true).open(&self.pipe_name)`
-//!    或 Windows Named Pipe 异步句柄建立连接；
-//! 2. 使用 `rs_protocol::wire::{write_request, read_response}` 收发帧；
-//! 3. 在 `main.rs` 中将 `MockSearchClient` 替换为 `PipeSearchClient::new(rs_protocol::PIPE_NAME)`。
+//! 特性：
+//! - 惰性连接与断线自动重连：GUI 启动时即使后端服务未开启也不会崩溃；
+//! - 复用同一条长连接：rs_sdk::PipeClient 内部为 Clone 的异步管道 Actor，支持并发 Cancel；
+//! - 全程以普通用户权限（asInvoker）运行，服务端负责只读 NTFS 索引与权限裁剪。
+
+use std::sync::Mutex;
 
 use rs_protocol::{
     ErrorCode, Fault, FetchPage, Page, RequestId, Search, SearchReady, SnapshotId, Status,
-    Welcome, PIPE_NAME,
+    Welcome,
 };
 
 use crate::client::SearchClient;
 
-#[allow(dead_code)]
 pub struct PipeSearchClient {
-    pipe_name: String,
+    #[cfg(windows)]
+    inner: Mutex<Option<rs_sdk::PipeClient>>,
+    #[cfg(not(windows))]
+    _unsupported: Mutex<()>,
 }
 
-#[allow(dead_code)]
 impl PipeSearchClient {
-    pub fn new(pipe_name: impl Into<String>) -> Self {
+    pub fn default_pipe() -> Self {
         Self {
-            pipe_name: pipe_name.into(),
+            #[cfg(windows)]
+            inner: Mutex::new(None),
+            #[cfg(not(windows))]
+            _unsupported: Mutex::new(()),
         }
     }
 
-    pub fn default_pipe() -> Self {
-        Self::new(PIPE_NAME)
+    #[cfg(windows)]
+    fn get_or_connect(&self) -> Result<rs_sdk::PipeClient, Fault> {
+        // 先尝试复用已有连接（立即释放锁，避免阻塞并发 Cancel）
+        if let Some(existing) = self.inner.lock().unwrap().clone() {
+            return Ok(existing);
+        }
+
+        match rs_sdk::PipeClient::connect() {
+            Ok(client) => {
+                *self.inner.lock().unwrap() = Some(client.clone());
+                Ok(client)
+            }
+            Err(_) => Err(Fault::new(
+                ErrorCode::VOLUME_UNAVAILABLE,
+                "搜索服务未连接",
+            )),
+        }
     }
 
-    fn not_ready(&self) -> Fault {
-        Fault::new(
-            ErrorCode::INDEX_NOT_READY,
-            &format!(
-                "PipeSearchClient ({}) 尚未启用，将在第 4 阶段与后端服务联调接入",
-                self.pipe_name
-            ),
-        )
+    #[cfg(windows)]
+    fn map_fault(&self, fault: Fault) -> Fault {
+        if fault.code == ErrorCode::VOLUME_UNAVAILABLE {
+            *self.inner.lock().unwrap() = None;
+            return Fault::new(ErrorCode::VOLUME_UNAVAILABLE, "搜索服务未连接");
+        }
+        fault
     }
 }
 
 impl SearchClient for PipeSearchClient {
     fn backend_label(&self) -> &'static str {
-        "NamedPipe (v1)"
+        "NamedPipe (实盘)"
     }
 
-    fn hello(&self, _request_id: RequestId) -> Result<Welcome, Fault> {
-        Err(self.not_ready())
+    fn hello(&self, request_id: RequestId) -> Result<Welcome, Fault> {
+        #[cfg(windows)]
+        {
+            let client = self.get_or_connect()?;
+            client.hello(request_id).map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = request_id;
+            Err(Fault::new(
+                ErrorCode::VOLUME_UNAVAILABLE,
+                "命名管道客户端仅支持 Windows",
+            ))
+        }
     }
 
-    fn search(&self, _request_id: RequestId, _query: Search) -> Result<SearchReady, Fault> {
-        Err(self.not_ready())
+    fn search(&self, request_id: RequestId, query: Search) -> Result<SearchReady, Fault> {
+        #[cfg(windows)]
+        {
+            let client = self.get_or_connect()?;
+            client
+                .search(request_id, query)
+                .map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request_id, query);
+            Err(Fault::new(
+                ErrorCode::VOLUME_UNAVAILABLE,
+                "命名管道客户端仅支持 Windows",
+            ))
+        }
     }
 
-    fn fetch_page(&self, _request_id: RequestId, _req: FetchPage) -> Result<Page, Fault> {
-        Err(self.not_ready())
+    fn fetch_page(&self, request_id: RequestId, req: FetchPage) -> Result<Page, Fault> {
+        #[cfg(windows)]
+        {
+            let client = self.get_or_connect()?;
+            client
+                .fetch_page(request_id, req)
+                .map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request_id, req);
+            Err(Fault::new(
+                ErrorCode::VOLUME_UNAVAILABLE,
+                "命名管道客户端仅支持 Windows",
+            ))
+        }
     }
 
-    fn release(&self, _request_id: RequestId, _snapshot: SnapshotId) -> Result<(), Fault> {
-        Ok(())
+    fn release(&self, request_id: RequestId, snapshot: SnapshotId) -> Result<(), Fault> {
+        #[cfg(windows)]
+        {
+            let Some(client) = self.inner.lock().unwrap().clone() else {
+                return Ok(());
+            };
+            client
+                .release(request_id, snapshot)
+                .map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request_id, snapshot);
+            Ok(())
+        }
     }
 
-    fn cancel(&self, _request_id: RequestId, _target: RequestId) -> Result<(), Fault> {
-        Ok(())
+    fn cancel(&self, request_id: RequestId, target: RequestId) -> Result<(), Fault> {
+        #[cfg(windows)]
+        {
+            // 仅在已有活跃连接时发送取消，绝不在未连接时阻塞触发重连握手
+            let Some(client) = self.inner.lock().unwrap().clone() else {
+                return Ok(());
+            };
+            client
+                .cancel(request_id, target)
+                .map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request_id, target);
+            Ok(())
+        }
     }
 
-    fn status(&self, _request_id: RequestId) -> Result<Status, Fault> {
-        Err(self.not_ready())
+    fn status(&self, request_id: RequestId) -> Result<Status, Fault> {
+        #[cfg(windows)]
+        {
+            let client = self.get_or_connect()?;
+            client.status(request_id).map_err(|f| self.map_fault(f))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = request_id;
+            Err(Fault::new(
+                ErrorCode::VOLUME_UNAVAILABLE,
+                "命名管道客户端仅支持 Windows",
+            ))
+        }
     }
 }
