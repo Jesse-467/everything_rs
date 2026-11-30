@@ -383,16 +383,32 @@ pub(crate) async fn serve(
     db.stop.store(true, Ordering::Release);
     Ok(())
 }
-pub fn console(drive: Option<&str>) -> io::Result<()> {
-    let db = Catalog::start(drive)?;
+pub(crate) fn run_with_stop(
+    drive: Option<&str>,
+    db_path: Option<std::path::PathBuf>,
+    stop: impl std::future::Future<Output = ()>,
+) -> io::Result<()> {
+    let db = Catalog::start_with_db(drive, db_path)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve(PIPE_NAME, db.clone(), false, async {
-        let _ = tokio::signal::ctrl_c().await;
-    }));
+    let result = rt.block_on(serve(PIPE_NAME, db.clone(), false, stop));
     db.stop.store(true, Ordering::Release);
+    db.save_snapshot();
     rt.shutdown_timeout(Duration::from_millis(150));
     result
+}
+
+pub fn console(drive: Option<&str>) -> io::Result<()> {
+    console_with_db(drive, None)
+}
+
+pub fn console_with_db(
+    drive: Option<&str>,
+    db_path: Option<std::path::PathBuf>,
+) -> io::Result<()> {
+    run_with_stop(drive, db_path, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }

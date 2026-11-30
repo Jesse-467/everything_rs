@@ -1,4 +1,4 @@
-//! 服务启动策略，供后续 SCM 入口与调试控制台共用。
+//! 服务启动策略，供 SCM 系统服务、单文件多入口与调试控制台共用。
 #![deny(unsafe_code)]
 
 #[cfg(windows)]
@@ -8,7 +8,12 @@ mod delta;
 #[cfg(windows)]
 mod hardlinks;
 #[cfg(windows)]
+mod persist;
+#[cfg(windows)]
 mod records;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod scm;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod security;
@@ -18,7 +23,12 @@ mod server;
 #[allow(unsafe_code)]
 mod storage;
 #[cfg(windows)]
-pub use server::console;
+pub use scm::{
+    default_db_path, default_program_data_dir, install_service, run_scm, spawn_parent_watchdog,
+    uninstall_service,
+};
+#[cfg(windows)]
+pub use server::{console, console_with_db};
 
 #[cfg(all(windows, feature = "integration-fixture"))]
 mod fixture;

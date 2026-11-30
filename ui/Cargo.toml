@@ -25,6 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
+# 单 exe 多入口打包：Windows 下内嵌 rs-service 库，源码层仍与 core/ 保持严格解耦
+[target.'cfg(windows)'.dependencies]
+rs-service = { path = "../core/crates/service" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

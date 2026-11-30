@@ -1,6 +1,7 @@
 use crate::{
     delta::{Delta, Metadata},
     hardlinks::HardLinks,
+    persist::{self, PersistedVolume},
     records,
     storage::{self, Location, Source},
 };
@@ -9,6 +10,7 @@ use rs_protocol::*;
 use std::{
     collections::{HashMap, HashSet},
     io,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
@@ -37,6 +39,7 @@ pub struct Catalog {
     sources: Vec<Option<Arc<Source>>>,
     state: RwLock<State>,
     pub stop: Arc<AtomicBool>,
+    db_path: Option<PathBuf>,
 }
 pub struct Cut {
     pub generation: u64,
@@ -74,7 +77,11 @@ pub fn code(e: &io::Error) -> ErrorCode {
     }
 }
 impl Catalog {
+    #[allow(dead_code)]
     pub fn start(drive: Option<&str>) -> io::Result<Arc<Self>> {
+        Self::start_with_db(drive, None)
+    }
+    pub fn start_with_db(drive: Option<&str>, db_path: Option<PathBuf>) -> io::Result<Arc<Self>> {
         let locations = storage::discover(drive)?;
         if locations.is_empty() {
             return Err(io::Error::new(
@@ -125,13 +132,19 @@ impl Catalog {
                 slots,
             }),
             stop: Arc::new(AtomicBool::new(false)),
+            db_path: db_path.clone(),
         });
+        let mut cached = db_path
+            .as_deref()
+            .map(persist::load_all)
+            .unwrap_or_default();
         for (index, source) in db.sources.iter().enumerate() {
+            let initial_cache = cached.remove(&db.locations[index].id);
             if let Some(source) = source.clone() {
                 let db = db.clone();
                 thread::Builder::new()
                     .name(format!("ntfs-{index}"))
-                    .spawn(move || worker(&db, index, &source))?;
+                    .spawn(move || worker(&db, index, &source, initial_cache))?;
             }
         }
         Ok(db)
@@ -240,6 +253,29 @@ impl Catalog {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    /// 将当前内存中所有已就绪卷的快照与 USN 游标原子写入 `.db`。
+    pub fn save_snapshot(&self) {
+        let Some(path) = self.db_path.as_deref() else {
+            return;
+        };
+        let snapshots: Vec<PersistedVolume> = {
+            let state = self.state.read().unwrap();
+            state
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let vol = slot.data.as_ref()?;
+                    if slot.journal == 0 {
+                        return None;
+                    }
+                    Some(PersistedVolume::from_live(vol, slot.journal, slot.next))
+                })
+                .collect()
+        };
+        if let Err(e) = persist::save_all(path, snapshots) {
+            eprintln!("写入索引缓存 {} 失败：{e}", path.display());
+        }
+    }
     #[cfg(feature = "integration-fixture")]
     pub fn fixture(location: Location, volume: Volume) -> Arc<Self> {
         let slot = Slot {
@@ -259,6 +295,7 @@ impl Catalog {
                 slots: vec![slot],
             }),
             stop: Arc::new(AtomicBool::new(false)),
+            db_path: None,
         })
     }
 }
@@ -304,30 +341,64 @@ pub(crate) fn refresh(
     }
     Ok(visited)
 }
-fn run(s: &Source, db: &Catalog, i: usize) -> io::Result<()> {
+fn run(s: &Source, db: &Catalog, i: usize, cached: Option<PersistedVolume>) -> io::Result<()> {
     let mark = s.journal()?;
-    let mut cursor = mark.next;
-    db.set(i, initial(), true);
-    let dir_ids = s.mft(|| db.stop.load(Ordering::Relaxed))?;
-    let mut loading = initial();
-    loading.phase = Phase::Hydrating;
-    db.set(i, loading, false);
-    let mut vol = Volume {
-        id: s.location.id,
-        mount: s.location.mount.clone(),
-        root: s.location.root,
-        dirs: HashMap::new(),
-    };
     let mut blocked = HashSet::new();
-    refresh(
-        |id| s.directory(id),
-        &mut vol,
-        dir_ids.into_iter().collect(),
-        &mut blocked,
-        &db.stop,
-    )?;
+    let (mut vol, mut cursor, resumed) = if let Some(saved) = cached.filter(|c| {
+        c.id == s.location.id
+            && c.root == s.location.root
+            && c.journal_id == mark.id
+            && c.next_usn >= mark.first.max(mark.lowest_valid)
+            && c.next_usn <= mark.next
+    }) {
+        match saved.into_volume(s.location.mount.clone()) {
+            Ok((v, _jid, next_usn)) => {
+                eprintln!(
+                    "{} 命中 .db 缓存（{} 个目录块），从 USN {} 增量续传。",
+                    String::from_utf16_lossy(&s.location.mount),
+                    v.dirs.len(),
+                    next_usn
+                );
+                (v, next_usn, true)
+            }
+            Err(_) => {
+                let v = Volume {
+                    id: s.location.id,
+                    mount: s.location.mount.clone(),
+                    root: s.location.root,
+                    dirs: HashMap::new(),
+                };
+                (v, mark.next, false)
+            }
+        }
+    } else {
+        let v = Volume {
+            id: s.location.id,
+            mount: s.location.mount.clone(),
+            root: s.location.root,
+            dirs: HashMap::new(),
+        };
+        (v, mark.next, false)
+    };
+
+    if !resumed {
+        db.set(i, initial(), true);
+        let dir_ids = s.mft(|| db.stop.load(Ordering::Relaxed))?;
+        let mut loading = initial();
+        loading.phase = Phase::Hydrating;
+        db.set(i, loading, false);
+        refresh(
+            |id| s.directory(id),
+            &mut vol,
+            dir_ids.into_iter().collect(),
+            &mut blocked,
+            &db.stop,
+        )?;
+    }
+
     let mut links = HardLinks::build(&mut vol, |id| s.file_metadata(id).ok());
     let mut working = Arc::new(vol);
+    let mut last_saved = Instant::now();
     let mut first = true;
     let mut retry_at = Instant::now() + Duration::from_secs(60);
     let mut retry_offset = 0usize;
@@ -394,6 +465,11 @@ fn run(s: &Source, db: &Catalog, i: usize) -> io::Result<()> {
                     String::from_utf16_lossy(&s.location.mount),
                     working.dirs.len()
                 );
+                db.save_snapshot();
+                last_saved = Instant::now();
+            } else if changed_state && last_saved.elapsed() >= Duration::from_secs(60) {
+                db.save_snapshot();
+                last_saved = Instant::now();
             }
             first = false;
         }
@@ -401,10 +477,10 @@ fn run(s: &Source, db: &Catalog, i: usize) -> io::Result<()> {
     }
     Ok(())
 }
-fn worker(db: &Catalog, i: usize, s: &Source) {
+fn worker(db: &Catalog, i: usize, s: &Source, mut initial_cache: Option<PersistedVolume>) {
     storage::background_priority();
     while !db.stop.load(Ordering::Relaxed) {
-        if let Err(e) = run(s, db, i) {
+        if let Err(e) = run(s, db, i, initial_cache.take()) {
             if db.stop.load(Ordering::Relaxed) {
                 break;
             }

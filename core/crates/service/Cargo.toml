@@ -7,11 +7,13 @@ publish.workspace = true
 [dependencies]
 rs-protocol = { workspace = true, features = ["async-wire"] }
 rs-index-core.workspace = true
+serde.workspace = true
+postcard.workspace = true
 tokio.workspace = true
 getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming"] }
+windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming", "Win32_System_Services"] }
 
 [features]
 integration-fixture = []

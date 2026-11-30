@@ -16,11 +16,11 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use rs_protocol::{Direction, EntryKind, ErrorCode, FileEntry, Highlight, Sort, SortField, TextField};
 
-use crate::actions::{self, SAFE_READONLY_MODE};
+use crate::actions;
 use crate::client::{SearchClient, SearchController, PAGE_SIZE};
 use crate::desktop::{DesktopEvent, DesktopIntegration};
 use crate::query::{BuiltinFilter, QueryState};
-use crate::service_launcher::{self, ServiceScope};
+use crate::service_launcher::{self, ElevateAction, ServiceScope};
 use crate::storage::{Bookmark, PersistedState};
 
 const DEBOUNCE_MS: u64 = 90;
@@ -35,6 +35,8 @@ struct BatchRenameDialog {
     prefix: String,
     suffix: String,
     add_index: bool,
+    single_name: String,
+    just_opened: bool,
 }
 
 impl BatchRenameDialog {
@@ -60,6 +62,9 @@ impl BatchRenameDialog {
     }
 
     fn build_plans(&self) -> Vec<(String, String)> {
+        if self.targets.len() == 1 {
+            return vec![(self.targets[0].0.clone(), self.single_name.trim().to_owned())];
+        }
         self.targets
             .iter()
             .enumerate()
@@ -102,6 +107,7 @@ pub struct RsSearchApp {
     elevate_rx: Option<mpsc::Receiver<Result<String, String>>>,
     retry_connect_until: Option<Instant>,
     next_retry_at: Option<Instant>,
+    last_status_poll: Instant,
 
     toast_message: Option<(String, Instant)>,
     new_bookmark_name: String,
@@ -151,6 +157,7 @@ impl RsSearchApp {
             elevate_rx: None,
             retry_connect_until: None,
             next_retry_at: None,
+            last_status_poll: Instant::now(),
             toast_message: None,
             new_bookmark_name: String::new(),
         };
@@ -169,15 +176,25 @@ impl RsSearchApp {
     }
 
     fn request_elevated_service(&mut self, ctx: &egui::Context) {
+        self.run_service_action(
+            ctx,
+            ElevateAction::RunPortable(self.service_scope.clone()),
+            "正在请求管理员授权启动只读索引服务...",
+        );
+    }
+
+    fn run_service_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: ElevateAction,
+        pending_toast: &str,
+    ) {
         if self.elevate_rx.is_some() {
             return;
         }
         self.auto_elevate_attempted = true;
-        self.set_toast("正在请求管理员授权启动只读索引服务...");
-        self.elevate_rx = Some(service_launcher::launch_elevated_async(
-            self.service_scope.clone(),
-            ctx.clone(),
-        ));
+        self.set_toast(pending_toast);
+        self.elevate_rx = Some(service_launcher::run_elevated_async(action, ctx.clone()));
     }
 
     fn poll_service_lifecycle(&mut self, ctx: &egui::Context) {
@@ -220,10 +237,24 @@ impl RsSearchApp {
             self.next_retry_at = Some(now + Duration::from_millis(500));
         }
 
-        // 4. 若已成功拿到快照，停止自动重试
+        // 4. 若已成功拿到快照，停止自动重试；并周期性检查后端 generation 实现外部变更自动强一致同步
         if self.controller.snapshot.is_some() {
             self.retry_connect_until = None;
             self.next_retry_at = None;
+            if let Some(st) = &self.controller.last_status {
+                if st.generation > self.controller.generation && !self.controller.is_searching {
+                    self.refresh_current_snapshot();
+                    return;
+                }
+            }
+            if self.window_visible && !self.controller.is_searching {
+                let elapsed = self.last_status_poll.elapsed();
+                if elapsed >= Duration::from_millis(1500) {
+                    self.last_status_poll = Instant::now();
+                    self.controller.refresh_status();
+                }
+                ctx.request_repaint_after(Duration::from_millis(1500));
+            }
             return;
         }
 
@@ -263,6 +294,18 @@ impl RsSearchApp {
             Err(err) => {
                 self.controller.last_error = Some(err);
             }
+        }
+    }
+
+    /// 写操作或外部 USN 变更后静默重建快照（保持当前滚动位置，触发后端 Catalog::cut 追平最新 USN）。
+    fn refresh_current_snapshot(&mut self) {
+        self.dirty_since = None;
+        self.selected_rows.clear();
+        self.checked_rows.clear();
+        self.anchor_row = None;
+        self.inline_path_select = None;
+        if let Ok(search) = self.query.compile() {
+            self.controller.submit_search(search);
         }
     }
 
@@ -480,7 +523,11 @@ impl RsSearchApp {
                 self.selected_full_paths()
             };
             match actions::move_to_recycle_bin(&paths) {
-                Ok(msg) | Err(msg) => self.set_toast(msg),
+                Ok(msg) => {
+                    self.set_toast(msg);
+                    self.refresh_current_snapshot();
+                }
+                Err(msg) => self.set_toast(msg),
             }
         }
     }
@@ -497,7 +544,7 @@ impl RsSearchApp {
                     // 1. 搜索输入框
                     let edit = egui::TextEdit::singleline(&mut self.query.input)
                         .id(search_id)
-                        .desired_width((ui.available_width() - 455.0).max(100.0))
+                        .desired_width((ui.available_width() - 510.0).max(90.0))
                         .hint_text("输入关键词即时搜索（支持 空格=AND、!取反、ext:pdf、*通配符）");
                     let resp = ui.add(edit);
 
@@ -635,6 +682,43 @@ impl RsSearchApp {
                             }
                         });
                     });
+
+                    // 7. 系统服务管理（安装后永久免 UAC 弹窗 + .db 落盘秒开）
+                    if self.auto_elevate_enabled {
+                        ui.menu_button("服务", |ui| {
+                            ui.set_min_width(210.0);
+                            if ui
+                                .button("安装系统服务（开机自启 / 免 UAC）")
+                                .on_hover_text("复制到 C:\\ProgramData\\RsSearch 并注册 RsIndex 系统服务，开启 index.db 断点续传")
+                                .clicked()
+                            {
+                                let scope = self.service_scope.clone();
+                                self.run_service_action(
+                                    ctx,
+                                    ElevateAction::InstallScm(scope),
+                                    "正在请求管理员权限安装系统服务 RsIndex...",
+                                );
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button("卸载系统服务")
+                                .on_hover_text("停止并卸载 RsIndex 系统服务")
+                                .clicked()
+                            {
+                                self.run_service_action(
+                                    ctx,
+                                    ElevateAction::UninstallScm,
+                                    "正在请求管理员权限卸载系统服务 RsIndex...",
+                                );
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("立即重连服务").clicked() {
+                                self.trigger_search_now();
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -698,14 +782,32 @@ impl RsSearchApp {
                         .weak(),
                     );
 
-                    if SAFE_READONLY_MODE {
-                        ui.separator();
-                        ui.label(
-                            RichText::new("只读保护")
-                                .color(Color32::from_rgb(0x2E, 0x7D, 0x32))
-                                .strong(),
+                    ui.separator();
+                    let ro = actions::is_readonly_mode();
+                    let (badge_text, badge_color, badge_tip) = if ro {
+                        (
+                            "只读保护",
+                            Color32::from_rgb(0x2E, 0x7D, 0x32),
+                            "当前默认只读（删除/重命名/粘贴已锁定）；点击切换为可修改模式",
                         )
-                        .on_hover_text("SAFE_READONLY_MODE=true：删除/重命名/粘贴写入操作已被硬性拦截");
+                    } else {
+                        (
+                            "可修改模式",
+                            Color32::from_rgb(0xE6, 0x51, 0x00),
+                            "当前允许重命名与移至回收站；点击恢复只读保护",
+                        )
+                    };
+                    if ui
+                        .small_button(RichText::new(badge_text).color(badge_color).strong())
+                        .on_hover_text(badge_tip)
+                        .clicked()
+                    {
+                        actions::set_readonly_mode(!ro);
+                        self.set_toast(if ro {
+                            "已切换为可修改模式（删除仅移至回收站，重启后自动恢复只读）"
+                        } else {
+                            "已恢复只读保护模式"
+                        });
                     }
 
                     // 错误或操作提示
@@ -1329,6 +1431,11 @@ impl RsSearchApp {
             }
         }
         if let Some(targets) = pending_open_rename {
+            let single_name = if targets.len() == 1 {
+                targets[0].1.clone()
+            } else {
+                String::new()
+            };
             self.batch_rename_dialog = Some(BatchRenameDialog {
                 targets,
                 find: String::new(),
@@ -1336,11 +1443,17 @@ impl RsSearchApp {
                 prefix: String::new(),
                 suffix: String::new(),
                 add_index: false,
+                single_name,
+                just_opened: true,
             });
         }
         if let Some(paths) = pending_trash {
             match actions::move_to_recycle_bin(&paths) {
-                Ok(msg) | Err(msg) => self.set_toast(msg),
+                Ok(msg) => {
+                    self.set_toast(msg);
+                    self.refresh_current_snapshot();
+                }
+                Err(msg) => self.set_toast(msg),
             }
         }
     }
@@ -1362,59 +1475,86 @@ impl RsSearchApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_width(480.0)
                 .show(ctx, |ui| {
-                    egui::Grid::new("batch_rename_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("查找文本：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.find).desired_width(340.0),
+                    if dlg.targets.len() == 1 {
+                        ui.label(RichText::new(format!("原路径：{}", dlg.targets[0].0)).weak());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("新名称：");
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut dlg.single_name)
+                                    .desired_width(360.0),
                             );
-                            ui.end_row();
-
-                            ui.label("替换为：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.replace).desired_width(340.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("添加前缀：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.prefix).desired_width(340.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("添加后缀：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut dlg.suffix).desired_width(340.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("序号：");
-                            ui.checkbox(&mut dlg.add_index, "追加递增序号 (_001, _002...)");
-                            ui.end_row();
+                            if dlg.just_opened {
+                                resp.request_focus();
+                                dlg.just_opened = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                execute_plans = Some(dlg.build_plans());
+                                close_dialog = true;
+                            }
                         });
+                    } else {
+                        dlg.just_opened = false;
+                        egui::Grid::new("batch_rename_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("查找文本：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.find).desired_width(340.0),
+                                );
+                                ui.end_row();
 
-                    ui.separator();
-                    ui.label(RichText::new("重命名预览（最多显示前 8 项）：").strong());
-                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                        for (i, (_, orig_name)) in dlg.targets.iter().take(8).enumerate() {
-                            let next_name = dlg.preview_name(orig_name, i);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(orig_name).weak());
-                                ui.label("→");
-                                ui.label(RichText::new(next_name).strong());
+                                ui.label("替换为：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.replace)
+                                        .desired_width(340.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("添加前缀：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.prefix)
+                                        .desired_width(340.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("添加后缀：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.suffix)
+                                        .desired_width(340.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("序号：");
+                                ui.checkbox(&mut dlg.add_index, "追加递增序号 (_001, _002...)");
+                                ui.end_row();
                             });
-                        }
-                        if dlg.targets.len() > 8 {
-                            ui.label(
-                                RichText::new(format!("... 其余 {} 项省略", dlg.targets.len() - 8))
-                                    .weak(),
-                            );
-                        }
-                    });
 
-                    if SAFE_READONLY_MODE {
+                        ui.separator();
+                        ui.label(RichText::new("重命名预览（最多显示前 8 项）：").strong());
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for (i, (_, orig_name)) in dlg.targets.iter().take(8).enumerate() {
+                                let next_name = dlg.preview_name(orig_name, i);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(orig_name).weak());
+                                    ui.label("→");
+                                    ui.label(RichText::new(next_name).strong());
+                                });
+                            }
+                            if dlg.targets.len() > 8 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "... 其余 {} 项省略",
+                                        dlg.targets.len() - 8
+                                    ))
+                                    .weak(),
+                                );
+                            }
+                        });
+                    }
+
+                    if actions::is_readonly_mode() {
                         ui.separator();
                         ui.label(
                             RichText::new(
@@ -1444,7 +1584,11 @@ impl RsSearchApp {
         }
         if let Some(plans) = execute_plans {
             match actions::batch_rename(&plans) {
-                Ok(msg) | Err(msg) => self.set_toast(msg),
+                Ok(msg) => {
+                    self.set_toast(msg);
+                    self.refresh_current_snapshot();
+                }
+                Err(msg) => self.set_toast(msg),
             }
         }
     }
@@ -1523,7 +1667,7 @@ fn show_row_context_menu(
             *action = RowMenuAction::OpenRename(batch_targets.to_vec());
             ui.close_menu();
         }
-        let del_label = if SAFE_READONLY_MODE {
+        let del_label = if actions::is_readonly_mode() {
             format!("批量移至回收站 ({checked_count} 项，只读锁定)")
         } else {
             format!("批量移至回收站 ({checked_count} 项)")
@@ -1569,7 +1713,7 @@ fn show_row_context_menu(
             *action = RowMenuAction::OpenRename(vec![(full.to_owned(), name.to_owned())]);
             ui.close_menu();
         }
-        let paste_label = if SAFE_READONLY_MODE {
+        let paste_label = if actions::is_readonly_mode() {
             "粘贴到此处 (只读锁定)"
         } else {
             "粘贴到此处"
@@ -1579,7 +1723,7 @@ fn show_row_context_menu(
             ui.close_menu();
         }
         ui.separator();
-        let del_label = if SAFE_READONLY_MODE {
+        let del_label = if actions::is_readonly_mode() {
             "移至回收站 (已由只读模式锁定)"
         } else {
             "移至回收站 (Delete)"
