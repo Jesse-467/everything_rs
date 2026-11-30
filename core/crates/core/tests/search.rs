@@ -1,4 +1,4 @@
-use rs_index_core::{search, DirectoryBlock, View, Volume, DIRECTORY, REPARSE};
+use rs_index_core::{search, DirMap, DirectoryBlock, View, Volume, DIRECTORY, REPARSE};
 use rs_protocol::*;
 use std::{
     collections::HashMap,

@@ -58,7 +58,7 @@ fn build_synthetic_volume(dir_count: usize, files_per_dir: usize) -> Volume {
             let num = (rng.next() % 10_000) as u32;
             let name = format!("{p}_{d}_{f}_{num}.{e}");
             let w: Vec<u16> = name.encode_utf16().collect();
-            let size = (rng.next() % (64 * 1024 * 1024)) as u64;
+            let size = rng.next() % (64 * 1024 * 1024);
             let mtime = 133_000_000_000_000_000 + (rng.next() % 100_000_000) as i64;
             blk.push(file_frn, &w, 0, Some(size), Some(mtime)).unwrap();
         }

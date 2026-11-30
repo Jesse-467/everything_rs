@@ -15,7 +15,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn block(entries: &[(u64, &str, u32, Option<u64>, Option<i64>)]) -> Arc<DirectoryBlock> {
+type BlockEntry<'a> = (u64, &'a str, u32, Option<u64>, Option<i64>);
+fn block(entries: &[BlockEntry<'_>]) -> Arc<DirectoryBlock> {
     let mut b = DirectoryBlock::default();
     for &(frn, name, attrs, size, mtime) in entries {
         b.push(frn, &wide(name), attrs, size, mtime).unwrap();

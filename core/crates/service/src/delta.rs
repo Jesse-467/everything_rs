@@ -184,7 +184,7 @@ mod tests {
             id: [1; 16],
             root: 1,
             mount: vec![68, 58, 92],
-            dirs: DirMap::from(HashMap::from([(1, Arc::new(dir(&[(42, "log", 0, 3)])))]),
+            dirs: DirMap::from(HashMap::from([(1, Arc::new(dir(&[(42, "log", 0, 3)])))])),
         };
         let old = volume.clone();
         let mut links = HardLinks::build(&mut volume, |_| None);
