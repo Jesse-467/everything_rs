@@ -1,5 +1,5 @@
 use crate::{check_cancel, Hit, View};
-use memchr::memmem::Finder;
+use memchr::{memchr2, memmem::Finder};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rs_protocol::*;
@@ -24,8 +24,77 @@ fn inside<T: Ord>(v: &T, r: &HalfOpen<T>) -> bool {
         && r.end_exclusive.as_ref().is_none_or(|hi| v < hi)
 }
 
+struct AsciiFoldMatcher {
+    needle_lower: Vec<u8>,
+    first_lo: u8,
+    first_hi: u8,
+    unicode_fallback: Option<Box<Regex>>,
+}
+
+impl AsciiFoldMatcher {
+    fn new(pattern: &str, fallback: Option<Regex>) -> Self {
+        let needle_lower: Vec<u8> = pattern.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let first_lo = needle_lower[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        Self {
+            needle_lower,
+            first_lo,
+            first_hi,
+            unicode_fallback: fallback.map(Box::new),
+        }
+    }
+
+    fn find_from(&self, hay: &[u8], mut offset: usize) -> Option<usize> {
+        let nlen = self.needle_lower.len();
+        while offset + nlen <= hay.len() {
+            let rel = memchr2(self.first_lo, self.first_hi, &hay[offset..])?;
+            let pos = offset + rel;
+            if pos + nlen > hay.len() {
+                return None;
+            }
+            if hay[pos..pos + nlen].eq_ignore_ascii_case(&self.needle_lower) {
+                return Some(pos);
+            }
+            offset = pos + 1;
+        }
+        None
+    }
+
+    fn is_match(&self, target: &str) -> bool {
+        match self.unicode_fallback.as_deref() {
+            Some(re) if !target.is_ascii() => re.is_match(target),
+            _ => self.find_from(target.as_bytes(), 0).is_some(),
+        }
+    }
+
+    fn push_highlights(&self, s: &str, mut add_span: impl FnMut(usize, usize)) {
+        match self.unicode_fallback.as_deref() {
+            Some(re) if !s.is_ascii() => {
+                for m in re.find_iter(s).filter(|m| !m.is_empty()).take(64) {
+                    add_span(m.start(), m.end());
+                }
+            }
+            _ => {
+                let bytes = s.as_bytes();
+                let nlen = self.needle_lower.len();
+                let mut offset = 0;
+                let mut count = 0;
+                while count < 64 {
+                    let Some(pos) = self.find_from(bytes, offset) else {
+                        break;
+                    };
+                    add_span(pos, pos + nlen);
+                    offset = pos + nlen;
+                    count += 1;
+                }
+            }
+        }
+    }
+}
+
 enum TextMatcher {
     AsciiContains(Box<Finder<'static>>),
+    AsciiFoldContains(AsciiFoldMatcher),
     Regex(Regex, MatchMode),
 }
 enum Leaf {
@@ -97,13 +166,38 @@ impl Plan {
                 pattern,
             } => {
                 self.path |= *field == TextField::FullPath;
-                if *mode == MatchMode::Contains
-                    && self.case
-                    && pattern.is_ascii()
-                    && !pattern.is_empty()
-                {
-                    let finder = Finder::new(pattern.as_bytes()).into_owned();
-                    Leaf::Text(*field, TextMatcher::AsciiContains(Box::new(finder)))
+                if *mode == MatchMode::Contains && pattern.is_ascii() && !pattern.is_empty() {
+                    if self.case || !pattern.bytes().any(|b| b.is_ascii_alphabetic()) {
+                        let finder = Finder::new(pattern.as_bytes()).into_owned();
+                        Leaf::Text(*field, TextMatcher::AsciiContains(Box::new(finder)))
+                    } else {
+                        let needs_unicode_alias = pattern
+                            .bytes()
+                            .any(|b| matches!(b.to_ascii_lowercase(), b's' | b'k'));
+                        let fallback = if needs_unicode_alias {
+                            Some(
+                                RegexBuilder::new(&regex::escape(pattern))
+                                    .case_insensitive(true)
+                                    .size_limit(2 << 20)
+                                    .dfa_size_limit(1 << 20)
+                                    .build()
+                                    .map_err(|e| {
+                                        let mut f =
+                                            Fault::new(ErrorCode::INVALID_QUERY, &e.to_string());
+                                        f.op_index = Some(n as u16);
+                                        f
+                                    })?,
+                            )
+                        } else {
+                            None
+                        };
+                        Leaf::Text(
+                            *field,
+                            TextMatcher::AsciiFoldContains(AsciiFoldMatcher::new(
+                                pattern, fallback,
+                            )),
+                        )
+                    }
                 } else {
                     let source = match mode {
                         MatchMode::Regex => pattern.clone(),
@@ -177,6 +271,9 @@ impl Plan {
                             Some(match matcher {
                                 TextMatcher::AsciiContains(finder) => {
                                     finder.find(target.as_bytes()).is_some()
+                                }
+                                TextMatcher::AsciiFoldContains(fold_matcher) => {
+                                    fold_matcher.is_match(target)
                                 }
                                 TextMatcher::Regex(re, _) => re.is_match(target),
                             })
@@ -256,6 +353,9 @@ impl Plan {
                         for pos in finder.find_iter(s.as_bytes()).take(64) {
                             add_span(pos, pos + needle_len);
                         }
+                    }
+                    TextMatcher::AsciiFoldContains(fold_matcher) => {
+                        fold_matcher.push_highlights(s, add_span);
                     }
                     TextMatcher::Regex(re, mode) => {
                         if *mode == MatchMode::Glob {
